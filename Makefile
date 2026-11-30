@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import pf-emulators pf-gateway sync-status lint
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -13,7 +13,7 @@ test-go:
 	cd sync && go test ./...
 
 test-python:
-	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py -q
+	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_invdash_mirror.py -q
 
 test-dotnet:
 	$(DOTNET) test backends/dotnet-azure/tests/DashboardApi.Tests/DashboardApi.Tests.csproj --nologo
@@ -40,6 +40,12 @@ local-seed:
 # DASH_BUCKET, AWS_PROFILE, and AWS_REGION come from the environment.
 dash-import:
 	python3 scripts/dash-import.py
+
+# Read-only mirror of investor-dashboard lake prefixes onto the local disk.
+# INVDASH_BUCKET is required. AWS_PROFILE defaults to invdash-mirror-ro.
+# AWS_REGION defaults to us-west-1.
+invdash-mirror:
+	python3 scripts/invdash-mirror.py
 
 sync-status:
 	@set -a && . ./scripts/hcd-sync-env.sh && set +a && cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once
