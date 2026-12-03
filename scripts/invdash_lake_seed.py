@@ -44,6 +44,8 @@ PREFIXES = (
 
 READ_PROFILE = "invdash-mirror-ro"
 REFUSED_PROFILES = frozenset({"default", "root", "invdash-hybrido-parquet-write"})
+# Same default as scripts/invdash-mirror.py. The sync script reads HYBRIDO_MIRROR_DIR.
+MIRROR_DIR_DEFAULT = "/Users/ram/invdash-mirror"
 RO_DIR = Path("/var/run/invdash-ro")
 BUCKET_ENV = "INVDASH_BUCKET"
 
@@ -140,13 +142,49 @@ def list_keys(s3, bucket: str) -> list[str]:
     return found
 
 
+def mirror_dir(env: dict | None = None) -> Path:
+    env = os.environ if env is None else env
+    raw = (env.get("HYBRIDO_MIRROR_DIR") or env.get("INVDASH_MIRROR_DIR") or MIRROR_DIR_DEFAULT).strip()
+    return Path(raw).expanduser()
+
+
+def _within(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return path != parent
+
+
+def lake_overlaps_mirror(lake_dir: Path, env: dict | None = None) -> bool:
+    """True when the lake directory is the PelFi mirror, or either path contains the other."""
+    local = lake_dir.expanduser().resolve()
+    other = mirror_dir(env).resolve()
+    return local == other or _within(local, other) or _within(other, local)
+
+
+def mirror_overlap_message() -> str:
+    return (
+        "lake dir overlaps the PelFi mirror directory. "
+        "Point LAKE_DIR at a different directory from INVDASH_MIRROR_DIR. "
+        "The mirror default is the directory make invdash-mirror uses. "
+        "See docs/invdash-collectors.md. No download was attempted."
+    )
+
+
 def seed_lake(lake_dir: Path, bucket: str, s3, sts, mirror=None) -> dict:
     """Download allowlisted keys into lake_dir. Local-only files stay in place."""
     mirror = mirror or _mirror()
+    if lake_overlaps_mirror(lake_dir):
+        raise SeedError(mirror_overlap_message())
     if not bucket or not bucket.strip():
         raise SeedError("INVDASH_BUCKET is required")
     mirror.assert_not_root(sts)
     lake_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lake_dir, 0o700)
+    except OSError:
+        pass
     keys = list_keys(s3, bucket)
     written = 0
     for key in keys:
@@ -171,6 +209,11 @@ def main(argv: list[str] | None = None) -> int:
         print(seed_block_message(missing), file=sys.stderr)
         return 1
     lake = Path(os.environ.get("LAKE_DIR") or "/var/lib/invdash/lake")
+    if not os.environ.get("HYBRIDO_MIRROR_DIR", "").strip():
+        os.environ["HYBRIDO_MIRROR_DIR"] = str(mirror_dir())
+    if lake_overlaps_mirror(lake):
+        print(mirror_overlap_message(), file=sys.stderr)
+        return 1
     home = Path(os.environ.get("HOME") or "/home/invdash")
     aws_dir = home / ".aws"
     aws_dir.mkdir(parents=True, exist_ok=True)

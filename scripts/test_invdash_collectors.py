@@ -185,11 +185,14 @@ def test_prepare_env_drops_scheduler_role_and_empty_watchlist():
     )
     assert "SCHEDULER_ROLE_ARN" not in prepared
     assert "WATCHLIST_TICKERS" not in prepared
-    assert prepared["LAKE_BUCKET"] == "local"
+    assert "LAKE_BUCKET" not in prepared
+    assert prepared["HYBRIDO_MIRROR_DIR"] == "/Users/ram/invdash-mirror"
     assert prepared["AWS_EC2_METADATA_DISABLED"] == "true"
     kept = collectors.prepare_collect_env({"WATCHLIST_TICKERS": "AAA,BBB", "LAKE_BUCKET": "already"})
     assert kept["WATCHLIST_TICKERS"] == "AAA,BBB"
     assert kept["LAKE_BUCKET"] == "already"
+    copied = collectors.prepare_collect_env({"INVDASH_BUCKET": "from-env"})
+    assert copied["LAKE_BUCKET"] == "from-env"
 
 
 def test_sync_preflight_fails_without_echoing_arns(tmp_path):
@@ -236,14 +239,19 @@ def test_write_profile_uses_the_signing_helper_and_refuses_delete():
         )
 
 
-def test_sync_argv_has_no_delete():
+def test_sync_argv_has_no_delete_and_json_is_opt_in():
     argv = collectors.sync_argv(Path("/var/lib/invdash/lake"), dry_run=True)
     assert argv[-1] == "--dry-run"
     assert "--delete" not in argv
+    assert "--include-serving-json" not in argv
+    assert "serving/dashboard.json" not in argv
     real = collectors.sync_argv(Path("/var/lib/invdash/lake"), dry_run=False)
     assert "--dry-run" not in real
     assert "--delete" not in real
     assert "sync_parquet_to_lake.py" in real[1]
+    opted = collectors.sync_argv(Path("/var/lib/invdash/lake"), dry_run=False, include_serving_json=True)
+    assert opted[-1] == "--include-serving-json"
+    assert "serving/dashboard.json" not in opted
 
 
 def test_parse_collect_result_uses_the_last_collector_line():
@@ -290,10 +298,18 @@ def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
     daily_text = yaml.dump(daily)
     assert "invdash-collector-keys" in daily_text
     assert "invdash-ra-cert" not in daily_text
+    assert daily["spec"]["suspend"] is True
+    assert sync["spec"]["suspend"] is True
+    assert sync["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"] == ["sync"]
+    assert "invdash-bucket-name" in sync_text
     assert daily["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"] == [
         "run",
         "daily-prices",
     ]
+    config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
+    assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"
+    assert config["data"]["HYBRIDO_MIRROR_DIR"] == "/Users/ram/invdash-mirror"
+    assert "chmod 0700" in (COLLECTORS_DIR / "workloads.yaml").read_text()
 
 
 def test_manual_jobs_split_read_and_write_credentials():
@@ -410,6 +426,34 @@ def test_image_pin_is_shared_and_the_dockerfile_does_not_listen():
     tilt = (ROOT / "Tiltfile").read_text()
     assert "localhost:5001/hcd-data-jobs" in tilt
     assert 'port_forwards = "8080:8080"' in tilt
+
+
+def test_cutover_gate_blocks_upload_and_rejects_the_placeholder(monkeypatch, tmp_path):
+    monkeypatch.delenv("LAKE_BUCKET", raising=False)
+    monkeypatch.delenv("INVDASH_BUCKET", raising=False)
+    monkeypatch.delenv("INVDASH_CUTOVER_GATE", raising=False)
+    assert collectors.cutover_open() is False
+    assert "Job Finished" in collectors.cutover_block_message()
+    assert "disable AWS schedules" in collectors.cutover_block_message()
+    assert collectors.sync_bucket_block({"LAKE_BUCKET": "invdash-lake"})
+    assert collectors.sync_bucket_block({})
+    assert collectors.sync_bucket_block({"INVDASH_BUCKET": "named-in-env"}) is None
+    code = collectors.run_sync(dry_run=False)
+    assert code == 1
+
+
+def test_lake_dir_must_differ_from_the_mirror(tmp_path):
+    mirror = tmp_path / "invdash-mirror"
+    mirror.mkdir()
+    nested = mirror / "lake"
+    nested.mkdir()
+    env = {"INVDASH_MIRROR_DIR": str(mirror)}
+    assert seed.lake_overlaps_mirror(mirror, env)
+    assert seed.lake_overlaps_mirror(nested, env)
+    other = tmp_path / "lake"
+    other.mkdir()
+    assert seed.lake_overlaps_mirror(other, env) is False
+    assert "/Users/ram/invdash-mirror" == seed.MIRROR_DIR_DEFAULT
 
 
 def test_lake_summary_counts_parquet_only(tmp_path):

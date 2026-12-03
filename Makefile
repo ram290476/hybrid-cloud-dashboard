@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-ls collect-secrets collect-render
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-secrets collect-render
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -83,6 +83,11 @@ collect-sync:
 collect-sync-dry-run:
 	@$(MAKE) collect NAME=sync-dry-run TIMEOUT=7200
 
+# Cutover upload of the JSON allowlist. The Job stays blocked while
+# INVDASH_CUTOVER_GATE is false. This target does not disable AWS schedules.
+collect-sync-serving-json:
+	@$(MAKE) collect NAME=sync-serving-json TIMEOUT=7200
+
 collect-ls:
 	@$(MAKE) collect NAME=ls TIMEOUT=300
 
@@ -93,8 +98,8 @@ sync-status:
 # required_version >= 1.6.0. CI installs Terraform 1.9.8. Validate only.
 # Build the images CI checks. No registry push and no deploy.
 # INVDASH_REF pins the investor-dashboard tree inside hcd-data-jobs.
-# The default is the head of investor-dashboard pull request 339.
-INVDASH_REF ?= d90b905857eaf120f2a539acbd311688753ebc74
+# The default is investor-dashboard main after pull request 339 merged.
+INVDASH_REF ?= 50078e71a987bc5cec479332594e78a4f4ec4435
 KUBE_CONTEXT ?= kind-hcd
 TIMEOUT ?= 3600
 images:

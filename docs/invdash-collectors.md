@@ -26,13 +26,7 @@ sync CronJob (profile invdash-hybrido-parquet-write)
 
 The image is `localhost:5001/hcd-data-jobs`. Tilt builds it. `make images` builds the same Dockerfile as `hcd-data-jobs:ci` for the images CI job. The build downloads investor-dashboard at `INVDASH_REF`.
 
-The default pin is `d90b905857eaf120f2a539acbd311688753ebc74`, the head of branch `cursor/hybrido-local-parquet-0600` (pull request 339). After that pull request merges, rebuild with the merge commit on main:
-
-```bash
-make images INVDASH_REF=<merge sha>
-```
-
-Set the same value as the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
+The default pin is `50078e71a987bc5cec479332594e78a4f4ec4435`, investor-dashboard main after pull request 339 merged. The same value is the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
 
 ## Schedule
 
@@ -64,6 +58,18 @@ Follow-ups run once, in that order, in the same Job. A follow-up does not schedu
 
 `trend-metrics` and `q2-company-ir-extract` have no CronJob. Q2C stays on AWS. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while the AWS `job:Q2C?partial` rule still starts extract on Lambda. Both sides would write `curated/company_metrics/` otherwise.
 
+Every CronJob is created with `suspend: true`. Local runs do not emit EventBridge `Job Finished`, so the hard cutover gate is not met. While AWS schedules are still on, a local cron would upsert the same yearly partitions. Leave the CronJobs suspended. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
+
+Cutover order, from the investor-dashboard runbook:
+
+1. `make collect-seed` into `/var/lib/invdash/lake`. That path is not PelFi's mirror.
+2. Stop here until local runs emit Job Finished events, or an equivalent trigger exists. They do not, today.
+3. Disable the AWS Scheduler schedules in a later investor-dashboard deploy. That step is not wired here.
+4. `make collect-sync` and, at that point, `make collect-sync-serving-json`.
+5. Remove `suspend: true` from the CronJobs.
+
+`INVDASH_CUTOVER_GATE` stays `false`. A real sync exits 1 before it calls `aws` while that value is false. A dry-run is still allowed. Setting the flag does not disable AWS schedules.
+
 Ticker-added runs of q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings stay on AWS. This cluster does not watch the prefs table. Set `WATCHLIST_TICKERS` so a scheduled run covers the watchlist.
 
 Leave `SCHEDULER_ROLE_ARN` unset. The entrypoint removes it if it is present. release-day creates one-off `at()` schedules only when that variable is set.
@@ -74,7 +80,9 @@ Leave `SCHEDULER_ROLE_ARN` unset. The entrypoint removes it if it is present. re
 
 The path is inside the kind node. `kind delete cluster` removes it. To keep the lake on the Mac disk across cluster recreates, add an `extraMounts` entry to `deploy/local/kind-config.yaml` for the same path and recreate the cluster with `make cluster-down && make cluster-up`.
 
-An init container chowns the mount to uid 65532, the image user. The main container has a read-only root filesystem. Home and `/tmp` are emptyDir volumes.
+An init container chowns the mount to uid 65532 and sets the directory mode to `0700`. LocalLake creates new files at `0600` and new directories at `0700`. The main container has a read-only root filesystem. Home and `/tmp` are emptyDir volumes.
+
+`LAKE_DIR` must not be the PelFi mirror directory. `make invdash-mirror` uses `INVDASH_MIRROR_DIR`, default `/Users/ram/invdash-mirror`. The collector ConfigMap sets `HYBRIDO_MIRROR_DIR` and `INVDASH_MIRROR_DIR` to that same path. The sync script refuses a lake directory that is that path or nested with it. The in-cluster lake stays `/var/lib/invdash/lake`.
 
 ## Image and Tilt
 
@@ -119,6 +127,8 @@ Non-secret values are ConfigMap `invdash-collector-config`:
 | `AWS_DEFAULT_REGION` | `us-west-1` |
 | `AWS_EC2_METADATA_DISABLED` | `true` |
 | `INVDASH_Q2_EXTRACT_ENABLED` | `false` |
+| `INVDASH_CUTOVER_GATE` | `false` until local runs emit Job Finished |
+| `HYBRIDO_MIRROR_DIR` | `/Users/ram/invdash-mirror` |
 | `WATCHLIST_TICKERS` | empty until you set every watchlist symbol, comma-separated |
 | `LAKE_DIR` | `/var/lib/invdash/lake` |
 
@@ -155,7 +165,7 @@ security add-generic-password -a invdash-mirror-ro -s invdash-mirror-secret-acce
 
 `make collect-secrets` also patches `WATCHLIST_TICKERS` on the ConfigMap when that variable is set. Apply the overlay first (`tilt up` or `kubectl --context kind-hcd apply -k deploy/overlays/local`) so the ConfigMap exists.
 
-Handlers require a non-empty `LAKE_BUCKET` even when files go to `LAKE_LOCAL_DIR`. The filesystem client ignores the bucket argument. The entrypoint sets `LAKE_BUCKET` from `INVDASH_BUCKET` when that is set, and otherwise uses the placeholder `local`.
+`local_collect` sets `LAKE_BUCKET` to `invdash-lake` when the variable is empty, so handlers that require a non-empty bucket can run. The filesystem client ignores that string. Sync rejects it. Before a real sync, set `INVDASH_BUCKET` in Secret `invdash-bucket-name`. The entrypoint copies that value to `LAKE_BUCKET` and does not print it.
 
 ## Seed
 
@@ -176,9 +186,12 @@ The profile is `invdash-mirror-ro`, the same read-only profile as `make invdash-
 ```bash
 make collect-sync-dry-run
 make collect-sync
+make collect-sync-serving-json
 ```
 
-Dry-run is the investor-dashboard command with `--dry-run`. The real sync is the same command without it. The wrapper never passes `--delete`. The upstream script uploads with `--sse AES256`, `--exclude *`, `--include *.parquet`, and profile `invdash-hybrido-parquet-write`.
+Dry-run is the investor-dashboard command with `--dry-run`. It lists objects and does not put them. The real sync is the same command without `--dry-run`, and the wrapper refuses it while `INVDASH_CUTOVER_GATE` is `false`. The wrapper never passes `--delete`. The upstream script uploads Parquet with `--sse AES256`, `--content-type application/vnd.apache.parquet`, `--exclude *`, `--include *.parquet`, and profile `invdash-hybrido-parquet-write`.
+
+`--include-serving-json` is off on the CronJob and on `make collect-sync`. `make collect-sync-serving-json` passes it, and that Job still stops at the cutover gate. When the gate is open the flag uploads only `serving/filings/<T>.json`, `serving/fundamentals_quarterly.json`, `serving/trend_metrics/latest/<T>.json`, and `curated/release_calendar/upcoming.json`, each with content-type `application/json`. `serving/dashboard.json` is never uploaded. The collector module's notes still say some of those JSON files stay local; the sync script and the runbook are the ones this repo follows.
 
 That profile is rendered at start into the container home, mode `0600`:
 
@@ -229,6 +242,9 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | --- | --- |
 | `missing API_KEY_...` or `SEC_USER_AGENT` | Run `make collect-secrets` after the env file or Keychain items exist. The message lists env names, not values. |
 | `Roles Anywhere is not configured` | Expected until Secret `invdash-ra-cert` and Secret `invdash-ra-config` exist. No upload was attempted. |
+| `invdash sync upload is off` | The cutover gate is closed. Local runs do not emit Job Finished. Leave the CronJobs suspended. |
+| `Set LAKE_BUCKET to the lake bucket name` | `INVDASH_BUCKET` is missing, or it is still the collector placeholder. Put the real name in Secret `invdash-bucket-name`. |
+| `lake dir overlaps the PelFi mirror` | `LAKE_DIR` is the mirror directory or nested with it. Keep the lake at `/var/lib/invdash/lake`. |
 | `the read-only download is not configured` | The seed needs Secret `invdash-mirror-ro` and Secret `invdash-bucket-name`. Use the same Keychain items as `make invdash-mirror`. |
 | `q2-company-ir-extract is not scheduled` | Leave it that way until the AWS `job:Q2C?partial` rule is disabled, then set `INVDASH_Q2_EXTRACT_ENABLED` to `true`. |
 | CronJob pods stay `CreateContainerConfigError` | A required Secret was marked optional in the manifest, so this should be rare. `kubectl --context kind-hcd -n hcd describe pod` names a missing key. |

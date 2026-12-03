@@ -1,8 +1,6 @@
 # Collector and Parquet sync image.
-# The investor-dashboard tree is pinned with INVDASH_REF. The default is the
-# head of pull request 339 (branch cursor/hybrido-local-parquet-0600). After
-# that pull request merges, rebuild with INVDASH_REF set to the merge commit
-# on main: make images INVDASH_REF=<sha>
+# The investor-dashboard tree is pinned with INVDASH_REF. The default is main
+# after pull request 339 merged.
 #
 # This image does not listen on a port. The facade keeps the Tilt forward.
 
@@ -21,7 +19,7 @@ RUN curl -fsSL -o /tmp/helper.tar.gz \
 
 FROM python:3.12-slim-bookworm
 
-ARG INVDASH_REF=d90b905857eaf120f2a539acbd311688753ebc74
+ARG INVDASH_REF=50078e71a987bc5cec479332594e78a4f4ec4435
 ARG INVDASH_REPO=https://github.com/ram290476/investor-dashboard
 
 RUN apt-get update \
