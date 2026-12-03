@@ -316,6 +316,16 @@ def test_manual_jobs_split_read_and_write_credentials():
     daily = yaml.safe_load(collectors.render_job("daily-prices"))
     assert daily["metadata"]["name"] == "invdash-manual-daily-prices"
     assert daily["metadata"]["namespace"] == "hcd"
+    container = daily["spec"]["template"]["spec"]["containers"][0]
+    assert container["command"] == [
+        "python3",
+        "services/data-jobs/scripts/local_collect.py",
+        "run",
+        "daily-prices",
+        "--lake-dir",
+        "/var/lib/invdash/lake",
+    ]
+    assert "args" not in container
     seed_job = yaml.safe_load(collectors.render_job("seed"))
     sync_job = yaml.safe_load(collectors.render_job("sync-dry-run"))
     assert "invdash-mirror-ro" in yaml.dump(seed_job)
@@ -324,6 +334,16 @@ def test_manual_jobs_split_read_and_write_credentials():
     assert "invdash-ra-cert" in yaml.dump(sync_job)
     assert "invdash-mirror-ro" not in yaml.dump(sync_job)
     assert "8080" not in yaml.dump(daily)
+
+
+def test_manual_job_uses_the_loaded_image():
+    loaded = "localhost:5001/hcd-data-jobs:tilt-f515291687afc93d"
+    job = yaml.safe_load(collectors.render_job("daily-prices", image=loaded))
+    pod = job["spec"]["template"]["spec"]
+    assert pod["containers"][0]["image"] == loaded
+    assert pod["initContainers"][0]["image"] == loaded
+    dev = yaml.safe_load(collectors.render_job("seed"))
+    assert dev["spec"]["template"]["spec"]["containers"][0]["image"] == "localhost:5001/hcd-data-jobs:dev"
 
 
 def test_kustomize_wires_the_pv_outside_the_namespace():
@@ -454,6 +474,41 @@ def test_lake_dir_must_differ_from_the_mirror(tmp_path):
     other.mkdir()
     assert seed.lake_overlaps_mirror(other, env) is False
     assert "/Users/ram/invdash-mirror" == seed.MIRROR_DIR_DEFAULT
+
+
+def test_make_collect_requires_a_name_and_does_not_run_tests():
+    missing = subprocess.run(["make", "collect"], cwd=ROOT, capture_output=True, text=True)
+    assert missing.returncode != 0
+    combined = missing.stdout + missing.stderr
+    assert "usage: make collect NAME=daily-prices" in combined
+    assert "pytest" not in combined
+    assert "test-go" not in combined
+    assert "test-python" not in combined
+    planned = subprocess.run(
+        ["make", "-n", "collect", "NAME=daily-prices"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert planned.returncode == 0
+    assert "invdash-collect-job.sh" in planned.stdout
+    assert "make test" not in planned.stdout
+    assert "pytest" not in planned.stdout
+    script = (SCRIPTS / "invdash-collect-job.sh").read_text()
+    assert 'context="kind-hcd"' in script
+    assert "cronjob invdash-sync" in script
+    makefile = (ROOT / "Makefile").read_text()
+    for line in makefile.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if "kubectl" in stripped:
+            assert "--context kind-hcd" in stripped, stripped
+        if stripped.startswith("kind ") and "get clusters" not in stripped:
+            assert "--name hcd" in stripped, stripped
+    assert "kind load docker-image" in makefile
+    assert "deploy:" in makefile
 
 
 def test_lake_summary_counts_parquet_only(tmp_path):

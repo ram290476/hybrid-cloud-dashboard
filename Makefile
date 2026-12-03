@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-secrets collect-render
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-secrets collect-render
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -61,18 +61,10 @@ collect-render:
 collect-secrets:
 	bash scripts/invdash-collectors-secret.sh
 
+# NAME is required. The recipe is a script so the shell command "test" cannot
+# be read as the test target. The script reads the image from the live CronJob.
 collect:
-	@set -eu; \
-	test -n "$(NAME)" || { echo "usage: make collect NAME=daily-prices" >&2; exit 1; }; \
-	job="invdash-manual-$(NAME)"; \
-	python3 scripts/invdash_collectors.py job "$(NAME)" > /tmp/invdash-manual-job.yaml; \
-	kubectl --context "$(KUBE_CONTEXT)" -n hcd delete job "$$job" --ignore-not-found; \
-	kubectl --context "$(KUBE_CONTEXT)" apply -f /tmp/invdash-manual-job.yaml; \
-	rm -f /tmp/invdash-manual-job.yaml; \
-	if ! kubectl --context "$(KUBE_CONTEXT)" -n hcd wait --for=condition=complete "job/$$job" --timeout="$(TIMEOUT)"s; then \
-	  kubectl --context "$(KUBE_CONTEXT)" -n hcd logs "job/$$job" || true; \
-	  exit 1; \
-	fi
+	bash scripts/invdash-collect-job.sh "$(NAME)" "$(TIMEOUT)"
 
 collect-seed:
 	@$(MAKE) collect NAME=seed TIMEOUT=21600
@@ -100,12 +92,26 @@ sync-status:
 # INVDASH_REF pins the investor-dashboard tree inside hcd-data-jobs.
 # The default is investor-dashboard main after pull request 339 merged.
 INVDASH_REF ?= 50078e71a987bc5cec479332594e78a4f4ec4435
-KUBE_CONTEXT ?= kind-hcd
 TIMEOUT ?= 3600
 images:
 	docker build -f facade/Dockerfile -t hcd-facade:ci .
 	docker build -f backends/go-gcp/Dockerfile -t hcd-go-gcp:ci .
 	docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t hcd-data-jobs:ci .
+
+# Load the :dev tag into kind and apply the local overlay. Tilt uses its own
+# tag; make collect reads whichever tag the CronJob is running.
+deploy:
+	@set -eu; \
+	img=localhost:5001/hcd-data-jobs:dev; \
+	if ! docker image inspect "$$img" >/dev/null 2>&1; then \
+	  if docker image inspect hcd-data-jobs:ci >/dev/null 2>&1; then \
+	    docker tag hcd-data-jobs:ci "$$img"; \
+	  else \
+	    docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t "$$img" .; \
+	  fi; \
+	fi; \
+	kind load docker-image "$$img" --name hcd; \
+	kubectl --context kind-hcd apply -k deploy/overlays/local
 
 terraform-validate:
 	@set -e; for dir in infra/terraform/gcp infra/terraform/aws infra/terraform/azure infra/terraform/cloudflare infra/terraform/aws/modules/lambda-url infra/terraform/labs/eks infra/terraform/labs/aks infra/terraform/labs/gke; do \
@@ -130,23 +136,23 @@ cluster-up:
 	  docker exec "$$node" mkdir -p /etc/containerd/certs.d/localhost:5001; \
 	  printf '%s\n' '[host."http://kind-registry:5000"]' | docker exec -i "$$node" cp /dev/stdin /etc/containerd/certs.d/localhost:5001/hosts.toml; \
 	done
-	helm upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --namespace envoy-gateway-system --create-namespace
-	kubectl apply -k deploy/overlays/local
+	helm --kube-context kind-hcd upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --namespace envoy-gateway-system --create-namespace
+	kubectl --context kind-hcd apply -k deploy/overlays/local
 
 cluster-down:
 	kind delete cluster --name hcd || true
 	docker rm -f kind-registry || true
 
 pf-emulators:
-	kubectl -n hcd-deps port-forward svc/minio 9000:9000 &
-	kubectl -n hcd-deps port-forward svc/fake-gcs 4443:4443 &
-	kubectl -n hcd-deps port-forward svc/azurite 10000:10000 &
-	kubectl -n hcd-deps port-forward svc/dynamodb 8000:8000 &
-	kubectl -n hcd-deps port-forward svc/firestore 8787:8080 &
-	kubectl -n hcd-deps port-forward svc/cosmos 18081:8081 18080:8080 11234:1234 &
+	kubectl --context kind-hcd -n hcd-deps port-forward svc/minio 9000:9000 &
+	kubectl --context kind-hcd -n hcd-deps port-forward svc/fake-gcs 4443:4443 &
+	kubectl --context kind-hcd -n hcd-deps port-forward svc/azurite 10000:10000 &
+	kubectl --context kind-hcd -n hcd-deps port-forward svc/dynamodb 8000:8000 &
+	kubectl --context kind-hcd -n hcd-deps port-forward svc/firestore 8787:8080 &
+	kubectl --context kind-hcd -n hcd-deps port-forward svc/cosmos 18081:8081 18080:8080 11234:1234 &
 
 pf-gateway:
-	kubectl -n envoy-gateway-system port-forward svc/$$(kubectl -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=hcd -o jsonpath='{.items[0].metadata.name}') 8088:80
+	kubectl --context kind-hcd -n envoy-gateway-system port-forward svc/$$(kubectl --context kind-hcd -n envoy-gateway-system get svc -l gateway.envoyproxy.io/owning-gateway-name=hcd -o jsonpath='{.items[0].metadata.name}') 8088:80
 
 lint:
 	gofmt -w libs facade backends/go-gcp sync
