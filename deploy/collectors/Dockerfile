@@ -1,6 +1,6 @@
 # Collector and Parquet sync image.
 # The investor-dashboard tree is pinned with INVDASH_REF. The default is main
-# after pull request 339 merged.
+# at bc235075f00691979e77e5c077d8a0d4be153e8f (pull request 340).
 #
 # This image does not listen on a port. The facade keeps the Tilt forward.
 
@@ -19,7 +19,7 @@ RUN curl -fsSL -o /tmp/helper.tar.gz \
 
 FROM python:3.12-slim-bookworm
 
-ARG INVDASH_REF=50078e71a987bc5cec479332594e78a4f4ec4435
+ARG INVDASH_REF=bc235075f00691979e77e5c077d8a0d4be153e8f
 ARG INVDASH_REPO=https://github.com/ram290476/investor-dashboard
 
 RUN apt-get update \
