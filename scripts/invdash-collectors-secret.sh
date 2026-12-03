@@ -13,7 +13,7 @@ elif [ -n "${1:-}" ]; then
   exit 2
 fi
 
-ctx="${KUBE_CONTEXT:-kind-hcd}"
+ctx="kind-hcd"
 ns="${KUBE_NAMESPACE:-hcd}"
 env_file="${INVDASH_COLLECTORS_ENV:-${HOME:-}/.config/invdash-collectors.env}"
 

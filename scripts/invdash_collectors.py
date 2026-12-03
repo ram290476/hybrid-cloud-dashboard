@@ -476,13 +476,29 @@ def _resources_yaml(mode: str) -> str:
     )
 
 
-def _container_yaml(mode: str, args: list[str]) -> str:
-    arg_lines = ["args:"] + [f"- {json.dumps(arg)}" for arg in args]
+def collect_command(name: str) -> list[str]:
+    """One collector, with no follow-up chain. The image WORKDIR is the investor-dashboard root."""
+    return [
+        "python3",
+        "services/data-jobs/scripts/local_collect.py",
+        "run",
+        name,
+        "--lake-dir",
+        LAKE_MOUNT,
+    ]
+
+
+def _container_yaml(mode: str, args: list[str], image: str | None = None, command: list[str] | None = None) -> str:
+    image = image or IMAGE
+    if command:
+        invocation = ["command:"] + [f"- {json.dumps(part)}" for part in command]
+    else:
+        invocation = ["args:"] + [f"- {json.dumps(part)}" for part in args]
     mounts, _volumes = _volumes_yaml(mode)
     body = "\n".join(
         [
             "- name: task",
-            f"  image: {IMAGE}",
+            f"  image: {image}",
             "  imagePullPolicy: IfNotPresent",
             _indent(_env_from_yaml(mode), 2),
             "  env:",
@@ -498,7 +514,7 @@ def _container_yaml(mode: str, args: list[str]) -> str:
             '    value: "1"',
             "  - name: PYTHONDONTWRITEBYTECODE",
             '    value: "1"',
-            *_indent("\n".join(arg_lines), 2).splitlines(),
+            *_indent("\n".join(invocation), 2).splitlines(),
             _indent(mounts, 2),
             _indent(_resources_yaml(mode), 2),
             "  securityContext:",
@@ -514,12 +530,13 @@ def _container_yaml(mode: str, args: list[str]) -> str:
     return body
 
 
-def _init_yaml() -> str:
+def _init_yaml(image: str | None = None) -> str:
+    image = image or IMAGE
     return "\n".join(
         [
             "initContainers:",
             "- name: lake-perms",
-            f"  image: {IMAGE}",
+            f"  image: {image}",
             "  imagePullPolicy: IfNotPresent",
             "  command: [\"sh\", \"-c\", \"mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake\"]",
             "  volumeMounts:",
@@ -532,7 +549,13 @@ def _init_yaml() -> str:
     )
 
 
-def _pod_spec(mode: str, args: list[str], deadline: int) -> str:
+def _pod_spec(
+    mode: str,
+    args: list[str],
+    deadline: int,
+    image: str | None = None,
+    command: list[str] | None = None,
+) -> str:
     _mounts, volumes = _volumes_yaml(mode)
     return "\n".join(
         [
@@ -544,13 +567,13 @@ def _pod_spec(mode: str, args: list[str], deadline: int) -> str:
             f"      invdash.collector/mode: {mode}",
             "  spec:",
             "    restartPolicy: Never",
-            _indent(_init_yaml(), 4),
+            _indent(_init_yaml(image), 4),
             "    securityContext:",
             "      fsGroup: 65532",
             "      seccompProfile:",
             "        type: RuntimeDefault",
             "    containers:",
-            _indent(_container_yaml(mode, args), 4),
+            _indent(_container_yaml(mode, args, image=image, command=command), 4),
             _indent(volumes, 4),
         ]
     )
@@ -636,12 +659,18 @@ def manual_job_name(kind: str) -> str:
     return f"invdash-manual-{kind}"
 
 
-def render_job(kind: str) -> str:
-    """One-shot Job for make collect / collect-seed / collect-sync."""
+def render_job(kind: str, image: str | None = None) -> str:
+    """One-shot Job for make collect / collect-seed / collect-sync.
+
+    image is the reference already loaded in the cluster. Collectors run
+    local_collect.py directly. Seed, sync, and ls keep the image entrypoint.
+    """
     name = manual_job_name(kind)
+    command = None
     if kind in BY_NAME:
         mode = "collect"
-        args = ["run", kind]
+        args = []
+        command = collect_command(kind)
         deadline = BY_NAME[kind].active_deadline_seconds
         label = kind
     elif kind == "sync":
@@ -656,7 +685,7 @@ def render_job(kind: str) -> str:
         mode, args, deadline, label = "collect", ["ls"], 300, "ls"
     else:
         raise SystemExit(f"unknown job {kind}")
-    body = _pod_spec(mode, args, deadline)
+    body = _pod_spec(mode, args, deadline, image=image, command=command)
     return "\n".join(
         [
             "apiVersion: batch/v1",
@@ -948,10 +977,19 @@ def main(argv: list[str] | None = None) -> int:
         (dest / "pv.yaml").write_text(render_pv())
         return 0
     if command == "job":
-        if len(argv) != 2:
-            print("usage: invdash_collectors.py job <name>", file=sys.stderr)
+        rest = argv[1:]
+        image = None
+        if "--image" in rest:
+            slot = rest.index("--image")
+            if slot + 1 >= len(rest):
+                print("usage: invdash_collectors.py job <name> [--image REF]", file=sys.stderr)
+                return 2
+            image = rest[slot + 1]
+            rest = rest[:slot] + rest[slot + 2 :]
+        if len(rest) != 1:
+            print("usage: invdash_collectors.py job <name> [--image REF]", file=sys.stderr)
             return 2
-        sys.stdout.write(render_job(argv[1]))
+        sys.stdout.write(render_job(rest[0], image=image))
         return 0
     if command == "run":
         if len(argv) != 2:

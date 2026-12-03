@@ -86,19 +86,22 @@ An init container chowns the mount to uid 65532 and sets the directory mode to `
 
 ## Image and Tilt
 
-`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
+`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. Tilt gives that image its own tag (`localhost:5001/hcd-data-jobs:tilt-<hash>`). It does not push a `:dev` tag to the registry on port 5001. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
+
+`make deploy` tags `localhost:5001/hcd-data-jobs:dev` (from `hcd-data-jobs:ci` when that image already exists, otherwise it builds it), loads that tag into the kind node with `kind load docker-image --name hcd`, and applies the overlay with `kubectl --context kind-hcd`.
 
 ```bash
 make collect-list
 make images          # CI tag hcd-data-jobs:ci, plus the facade and go-gcp images
 make collect-list-image
+make deploy          # kind-load :dev and apply the overlay
 ```
 
 `make collect-list` prints this repo's schedule catalog. `make collect-list-image` runs `python services/data-jobs/scripts/local_collect.py list` inside the CI image, which is the investor-dashboard entrypoint.
 
 ## Run one collector, seed, or sync
 
-The kubectl context defaults to `kind-hcd` (`KUBE_CONTEXT` overrides it). The Mac's current context is often `orbstack`, which does not have these resources.
+These targets pass `--context kind-hcd` on every kubectl call. The Mac's current context is often `orbstack`, which does not have these resources.
 
 ```bash
 make collect-list
@@ -109,7 +112,13 @@ make collect-sync
 make collect-ls
 ```
 
-`make collect NAME=trend-metrics` runs that collector on its own. `make collect NAME=q2-company-ir-extract` exits with the refusal above until the flag is true.
+Every `kubectl` call in these targets passes `--context kind-hcd`. The host's current context is often a different cluster.
+
+`make collect` with no `NAME` exits 1 and prints `usage: make collect NAME=daily-prices`. It does not run `make test`.
+
+`make collect NAME=daily-prices` reads the image from `cronjob/invdash-sync` and starts a Job whose command is `python3 services/data-jobs/scripts/local_collect.py run daily-prices --lake-dir /var/lib/invdash/lake`. After `tilt up` that image is the Tilt tag. After `make deploy` it is `localhost:5001/hcd-data-jobs:dev`. The same lookup is what `make collect-seed`, `make collect-sync-dry-run`, and the other `collect-*` job targets use. A missing `NAME` is the only case that stops before talking to the cluster.
+
+`make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run calls `local_collect.py` directly, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The suspended CronJob for the scheduled collectors still uses that wrapper. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
 
 `make collect-ls` prints a parquet count per allowlisted prefix. A zero count before the first successful collect is expected.
 
@@ -253,8 +262,8 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | Job failed and the handler error is an HTTP 401 or 403 | The `API_KEY_*` value for that collector is missing or stale. Update the Secret and rerun `make collect NAME=<name>`. |
 | `unknown collector` | `make collect-list` prints the names. |
 | Sync dry-run fails after the preflight | The profile rendered, and `aws` returned an error. The usual causes are a cert that does not match the trust anchor, a clock skew, or a role that cannot list the prefix. The collector logs do not include the ARN values. |
-| `make collect` talks to the wrong cluster | Set `KUBE_CONTEXT=kind-hcd`. The default in the Makefile is already `kind-hcd`. |
-| Image pull `ErrImageNeverPull` or `ImagePullBackOff` | Run `tilt up` or `make images` and load the image into kind. The manifest tag is `localhost:5001/hcd-data-jobs:dev`. |
+| `make collect` talks to the wrong cluster | The targets pass `--context kind-hcd`. If kubectl still misses the CronJob, the cluster is not the kind cluster named `hcd`. Run `tilt up` or `make deploy` against that cluster. |
+| Image pull `ErrImageNeverPull` or `ImagePullBackOff` for `localhost:5001/hcd-data-jobs:dev` | The manual Job is using a tag the cluster does not have. After Tilt, run `make collect` again so it copies the `tilt-<hash>` tag from `cronjob/invdash-sync`. After a manifest apply, run `make deploy`, which `kind load`s the `:dev` tag into cluster `hcd`. |
 
 AWS schedules stay enabled until a later investor-dashboard change sets `disable_hybrido_collector_schedules`. Do not apply Terraform from this repo for that flag. A local collect does not emit EventBridge `Job Finished`, so `dashboard-build` on AWS still depends on the AWS collectors until that gap is handled.
 
