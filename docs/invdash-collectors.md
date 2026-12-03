@@ -1,0 +1,247 @@
+# Investor-dashboard collectors on Hybrido
+
+The 16 Parquet collectors from [investor-dashboard#339](https://github.com/ram290476/investor-dashboard/pull/339) run on the local kind cluster `hcd`. They write the same object keys as files under `/var/lib/invdash/lake`. A separate sync CronJob uploads `*.parquet` from that directory. This page is the Hybrido side of that contract. The collector code itself stays in investor-dashboard.
+
+`make invdash-mirror` is a different copy. It still fills `/Users/ram/invdash-mirror` for PelFi and it still uses profile `invdash-mirror-ro`. Nothing in this setup changes that command.
+
+The collectors do not listen on a port. Host port 8080 stays the Tilt facade forward. See [local-ports.md](local-ports.md).
+
+## Architecture
+
+```
+CronJob (America/New_York)
+    -> data-jobs image
+        -> python services/data-jobs/scripts/local_collect.py run <name> --lake-dir /var/lib/invdash/lake
+        -> follow-up run, when the cadence table says so
+    -> PVC invdash-lake mounted at /var/lib/invdash/lake
+        -> kind node hostPath /var/lib/invdash/lake
+
+seed Job (one shot, read-only profile invdash-mirror-ro)
+    -> download the 23 prefixes into the same directory
+
+sync CronJob (profile invdash-hybrido-parquet-write)
+    -> aws_signing_helper credential-process
+    -> python services/data-jobs/scripts/sync_parquet_to_lake.py --lake-dir /var/lib/invdash/lake
+```
+
+The image is `localhost:5001/hcd-data-jobs`. Tilt builds it. `make images` builds the same Dockerfile as `hcd-data-jobs:ci` for the images CI job. The build downloads investor-dashboard at `INVDASH_REF`.
+
+The default pin is `d90b905857eaf120f2a539acbd311688753ebc74`, the head of branch `cursor/hybrido-local-parquet-0600` (pull request 339). After that pull request merges, rebuild with the merge commit on main:
+
+```bash
+make images INVDASH_REF=<merge sha>
+```
+
+Set the same value as the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
+
+## Schedule
+
+Times are America/New_York. Kubernetes CronJob `timeZone` is `America/New_York`. EventBridge `cron(minute hour ? * dow *)` becomes `minute hour * * dow`, with `MON-FRI` as `1-5` and `MON` as `1`. `rate(15 minutes)` becomes `*/15 * * * *`, including weekends, which is what a rate expression does.
+
+| Collector | Job id | Kubernetes schedule | After a successful run |
+| --- | --- | --- | --- |
+| daily-prices | D4 | `45 16 * * 1-5` | release-day, then trend-metrics |
+| hourly-prices | H1 | `5 10-16 * * 1-5` | |
+| news-sentiment | H2 | `15 * * * 1-5` | |
+| regulatory-feeds | H3 | `25 6-22 * * 1-5` | |
+| gov-contracts | D5 | `45 17 * * 1-5` | |
+| macro-daily | D1 | `0 7 * * 1-5` | trend-metrics |
+| q1-fundamentals | Q1 | `30 8 * * 1` | |
+| q2-company-ir-extract | Q2X | none | manual, and only after the AWS rule is disabled |
+| short-interest | SHORT | `30 18 * * 1-5` | |
+| options-daily | OPTIONS | `50 16 * * 1-5` | |
+| backfill | BACKFILL | `*/15 * * * *` | release-day and trend-metrics when `batches > 0` |
+| price-reconcile | RECONCILE | `15 19 * * 1-5` | release-day, then trend-metrics |
+| release-day | M1 | `35 6 * * 1-5` | trend-metrics |
+| sec-filings | SEC | `0 6 * * 1-5` | |
+| fund-filings | FUND | `0 7 * * 1-5` | |
+| trend-metrics | TREND | none | chained, as the rows above describe |
+| sync | | `40 * * * 1-5` | |
+
+The sync cadence is not in the investor-dashboard contract. This repo runs it hourly at minute 40 on weekdays, after the :15 and :25 jobs in that hour, plus the manual targets below.
+
+Follow-ups run once, in that order, in the same Job. A follow-up does not schedule its own follow-ups, so daily-prices runs release-day and then trend-metrics a single time. If release-day fails, trend-metrics still runs, and the Job exits non-zero.
+
+`trend-metrics` and `q2-company-ir-extract` have no CronJob. Q2C stays on AWS. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while the AWS `job:Q2C?partial` rule still starts extract on Lambda. Both sides would write `curated/company_metrics/` otherwise.
+
+Ticker-added runs of q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings stay on AWS. This cluster does not watch the prefs table. Set `WATCHLIST_TICKERS` so a scheduled run covers the watchlist.
+
+Leave `SCHEDULER_ROLE_ARN` unset. The entrypoint removes it if it is present. release-day creates one-off `at()` schedules only when that variable is set.
+
+## Storage
+
+`deploy/overlays/local/collectors/pv.yaml` is a hostPath PersistentVolume at `/var/lib/invdash/lake` on the kind node (`type: DirectoryOrCreate`). The PVC `invdash-lake` in namespace `hcd` binds to it. Collectors, the seed Job, and the sync CronJob mount that claim at `/var/lib/invdash/lake`.
+
+The path is inside the kind node. `kind delete cluster` removes it. To keep the lake on the Mac disk across cluster recreates, add an `extraMounts` entry to `deploy/local/kind-config.yaml` for the same path and recreate the cluster with `make cluster-down && make cluster-up`.
+
+An init container chowns the mount to uid 65532, the image user. The main container has a read-only root filesystem. Home and `/tmp` are emptyDir volumes.
+
+## Image and Tilt
+
+`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
+
+```bash
+make collect-list
+make images          # CI tag hcd-data-jobs:ci, plus the facade and go-gcp images
+make collect-list-image
+```
+
+`make collect-list` prints this repo's schedule catalog. `make collect-list-image` runs `python services/data-jobs/scripts/local_collect.py list` inside the CI image, which is the investor-dashboard entrypoint.
+
+## Run one collector, seed, or sync
+
+The kubectl context defaults to `kind-hcd` (`KUBE_CONTEXT` overrides it). The Mac's current context is often `orbstack`, which does not have these resources.
+
+```bash
+make collect-list
+make collect NAME=daily-prices
+make collect-seed
+make collect-sync-dry-run
+make collect-sync
+make collect-ls
+```
+
+`make collect NAME=trend-metrics` runs that collector on its own. `make collect NAME=q2-company-ir-extract` exits with the refusal above until the flag is true.
+
+`make collect-ls` prints a parquet count per allowlisted prefix. A zero count before the first successful collect is expected.
+
+## Configuration
+
+Non-secret values are ConfigMap `invdash-collector-config`:
+
+| Key | Value |
+| --- | --- |
+| `OPTIONS_ENABLED` | `true` (matches `enable_options_daily`) |
+| `MAX_USER_TICKERS` | `25` |
+| `BACKFILL_YEARS` | `5` |
+| `BACKFILL_BATCH_DAYS` | `90` |
+| `BACKFILL_MAX_BATCHES` | `5` |
+| `AWS_DEFAULT_REGION` | `us-west-1` |
+| `AWS_EC2_METADATA_DISABLED` | `true` |
+| `INVDASH_Q2_EXTRACT_ENABLED` | `false` |
+| `WATCHLIST_TICKERS` | empty until you set every watchlist symbol, comma-separated |
+| `LAKE_DIR` | `/var/lib/invdash/lake` |
+
+An empty `WATCHLIST_TICKERS` is removed before the collector runs, and the handler then uses the prefs table. On this cluster the prefs table is the local emulator, so set the watchlist in the ConfigMap for a real collect.
+
+Provider keys use `API_KEY_<NAME>` with hyphens turned into underscores: `API_KEY_ALPACA_KEY_ID`, `API_KEY_ALPACA_SECRET_KEY`, `API_KEY_FINNHUB`, `API_KEY_ALPHA_VANTAGE`, `API_KEY_MASSIVE`, `API_KEY_API_DATA_GOV`, `API_KEY_SAM_GOV`, `API_KEY_FRED`, `API_KEY_FINRA_CLIENT_ID`, `API_KEY_FINRA_CLIENT_SECRET`, `API_KEY_BLS`, `API_KEY_BEA`, `API_KEY_CENSUS`. `SEC_USER_AGENT` is required for `sec-filings`, `fund-filings`, and `q2-company-ir-extract`. Use a contact string the SEC accepts, for example a product name and an email address.
+
+Those values, the bucket name, and the Roles Anywhere ARNs are Secrets created on the Mac. The repo has `deploy/collectors/secret.example.yaml` and `deploy/collectors/collectors.env.example` with `REPLACE_ME` and blank lines. Kustomize does not apply the example.
+
+```bash
+cp deploy/collectors/collectors.env.example ~/.config/invdash-collectors.env
+chmod 600 ~/.config/invdash-collectors.env
+# fill the values, then:
+make collect-secrets
+```
+
+`make collect-secrets` reads `~/.config/invdash-collectors.env` (or `INVDASH_COLLECTORS_ENV`) and the environment. It prints secret names and key names. It does not print values. On a Mac it also reads Keychain items when the env var is empty:
+
+| Secret | Keys | Mac source |
+| --- | --- | --- |
+| `invdash-collector-keys` | `API_KEY_*`, `SEC_USER_AGENT` | env, or Keychain account `invdash`, service `invdash-collector-<ENV_NAME>` |
+| `invdash-bucket-name` | `INVDASH_BUCKET` | env |
+| `invdash-ra-config` | `INVDASH_RA_TRUST_ANCHOR_ARN`, `INVDASH_RA_PROFILE_ARN`, `INVDASH_WRITE_ROLE_ARN` | env. All three together |
+| `invdash-ra-cert` | `certificate`, `private-key` | `INVDASH_RA_CERT_FILE` and `INVDASH_RA_KEY_FILE` |
+| `invdash-mirror-ro` | `access-key-id`, `secret-access-key` | env `INVDASH_MIRROR_ACCESS_KEY_ID` and `INVDASH_MIRROR_SECRET_ACCESS_KEY`, or the Keychain items `make invdash-mirror` already uses |
+
+Keychain examples, with placeholders:
+
+```bash
+security add-generic-password -a invdash -s invdash-collector-API_KEY_FRED -w '<key>' -U
+security add-generic-password -a invdash-mirror-ro -s invdash-mirror-access-key-id -w '<ACCESS_KEY_ID>' -U
+security add-generic-password -a invdash-mirror-ro -s invdash-mirror-secret-access-key -w '<SECRET_ACCESS_KEY>' -U
+```
+
+`make collect-secrets` also patches `WATCHLIST_TICKERS` on the ConfigMap when that variable is set. Apply the overlay first (`tilt up` or `kubectl --context kind-hcd apply -k deploy/overlays/local`) so the ConfigMap exists.
+
+Handlers require a non-empty `LAKE_BUCKET` even when files go to `LAKE_LOCAL_DIR`. The filesystem client ignores the bucket argument. The entrypoint sets `LAKE_BUCKET` from `INVDASH_BUCKET` when that is set, and otherwise uses the placeholder `local`.
+
+## Seed
+
+Run the seed once, before the first collector, so upserts see the rows already in the lake.
+
+```bash
+make collect-seed
+```
+
+The Job lists and downloads every object under the 23 prefixes into `/var/lib/invdash/lake`. That includes JSON sidecars such as the backfill state file, so a resumed backfill sees its checkpoint. It does not delete remote objects. It does not remove a local file that the listing omits. It does not download `serving/dashboard.json` or `curated/release_calendar`.
+
+The profile is `invdash-mirror-ro`, the same read-only profile as `make invdash-mirror`. The seed does not use `invdash-hybrido-parquet-write`. The destination is the lake volume, not `/Users/ram/invdash-mirror`.
+
+`INVDASH_BUCKET` is required. The Job exits non-zero, before any download, when the bucket or the read-only Secret is missing.
+
+## Sync and Roles Anywhere
+
+```bash
+make collect-sync-dry-run
+make collect-sync
+```
+
+Dry-run is the investor-dashboard command with `--dry-run`. The real sync is the same command without it. The wrapper never passes `--delete`. The upstream script uploads with `--sse AES256`, `--exclude *`, `--include *.parquet`, and profile `invdash-hybrido-parquet-write`.
+
+That profile is rendered at start into the container home, mode `0600`:
+
+```
+[profile invdash-hybrido-parquet-write]
+region = us-west-1
+credential_process = /usr/local/bin/aws_signing_helper credential-process --certificate /var/run/invdash-ra/certificate --private-key /var/run/invdash-ra/private-key --trust-anchor-arn <INVDASH_RA_TRUST_ANCHOR_ARN> --profile-arn <INVDASH_RA_PROFILE_ARN> --role-arn <INVDASH_WRITE_ROLE_ARN>
+```
+
+The certificate and private key come from Secret `invdash-ra-cert`. The three ARNs come from Secret `invdash-ra-config`. None of those values are in git.
+
+Until the certificate and the trust anchor exist, which is the current state, the sync command exits 1 before it calls `aws`. The message names the missing Secret keys and env vars and points back at this page. The hourly CronJob does the same thing until the Secret is created. `backoffLimit` is 1, so a missing cert does not retry inside the Job.
+
+The sync script in the pinned investor-dashboard commit names the destination bucket itself. This repo does not pass `INVDASH_BUCKET` into that script and does not store the bucket name. `INVDASH_BUCKET` is for the seed.
+
+The write principal is only on the sync Pod. Collector Pods do not mount the certificate. The seed Pod mounts `invdash-mirror-ro` and does not mount the certificate.
+
+## Verify Parquet locally
+
+After a collect:
+
+```bash
+make collect-ls
+kubectl --context kind-hcd -n hcd logs job/invdash-manual-daily-prices
+```
+
+On the kind node the files are under `/var/lib/invdash/lake`, for example `curated/prices_daily/ticker=<T>/year=<YYYY>/prices.parquet`. A local run also writes `curated/ingestion_runs/year=<YYYY>/month=<MM>/<run_id>.parquet`.
+
+From a machine with the lake directory and `pyarrow`:
+
+```bash
+python3 -c 'import pyarrow.parquet as pq; print(pq.read_schema("/var/lib/invdash/lake/curated/prices_daily/ticker=TSLA/year=2026/prices.parquet"))'
+```
+
+Replace the path with a file `make collect-ls` showed. Schema parity with the lake is what investor-dashboard's tests cover. The known company-metrics gaps (NVIDIA through the July 26 quarter, Marvell through the August 1 quarter, missing diluted EPS at fiscal year end, Amazon gross profit in companyfacts through 2009, QuantumScape with no revenue series) are not regressions.
+
+Then:
+
+```bash
+make collect-sync-dry-run
+```
+
+A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `make collect-sync` only after that output looks right.
+
+## Troubleshooting
+
+| What you see | What to do |
+| --- | --- |
+| `missing API_KEY_...` or `SEC_USER_AGENT` | Run `make collect-secrets` after the env file or Keychain items exist. The message lists env names, not values. |
+| `Roles Anywhere is not configured` | Expected until Secret `invdash-ra-cert` and Secret `invdash-ra-config` exist. No upload was attempted. |
+| `the read-only download is not configured` | The seed needs Secret `invdash-mirror-ro` and Secret `invdash-bucket-name`. Use the same Keychain items as `make invdash-mirror`. |
+| `q2-company-ir-extract is not scheduled` | Leave it that way until the AWS `job:Q2C?partial` rule is disabled, then set `INVDASH_Q2_EXTRACT_ENABLED` to `true`. |
+| CronJob pods stay `CreateContainerConfigError` | A required Secret was marked optional in the manifest, so this should be rare. `kubectl --context kind-hcd -n hcd describe pod` names a missing key. |
+| PVC `invdash-lake` is Pending | The PV is cluster-scoped and is applied from `deploy/overlays/local/collectors/pv.yaml`. Re-apply the overlay. The kind node must allow hostPath. |
+| Collector writes `Permission denied` on the lake | The init container `lake-perms` should chown the mount to uid 65532. Check that container's logs. |
+| Job failed and the handler error is an HTTP 401 or 403 | The `API_KEY_*` value for that collector is missing or stale. Update the Secret and rerun `make collect NAME=<name>`. |
+| `unknown collector` | `make collect-list` prints the names. |
+| Sync dry-run fails after the preflight | The profile rendered, and `aws` returned an error. The usual causes are a cert that does not match the trust anchor, a clock skew, or a role that cannot list the prefix. The collector logs do not include the ARN values. |
+| `make collect` talks to the wrong cluster | Set `KUBE_CONTEXT=kind-hcd`. The default in the Makefile is already `kind-hcd`. |
+| Image pull `ErrImageNeverPull` or `ImagePullBackOff` | Run `tilt up` or `make images` and load the image into kind. The manifest tag is `localhost:5001/hcd-data-jobs:dev`. |
+
+AWS schedules stay enabled until a later investor-dashboard change sets `disable_hybrido_collector_schedules`. Do not apply Terraform from this repo for that flag. A local collect does not emit EventBridge `Job Finished`, so `dashboard-build` on AWS still depends on the AWS collectors until that gap is handled.
+
+## What stays on AWS
+
+`q2-company-ir-collect`, `q2-company-ir-serve`, `deep-dive-collect`, `fund-profile`, `dashboard-build`, and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. This cluster does not run them and does not upload `serving/dashboard.json` or `curated/release_calendar`.

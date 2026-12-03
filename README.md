@@ -30,6 +30,7 @@ docs/runbooks/public-dns.md   GoDaddy CNAME for hybridcloud.vellamsetti.com
 docs/local-ports.md           Host, cluster, and dependency ports for local kind + Tilt
 docs/dash-import.md           make dash-import: copy investor-dashboard serving data into the local stores
 docs/invdash-mirror.md        make invdash-mirror: local read-only mirror of the investor-dashboard lake
+docs/invdash-collectors.md    kind CronJobs that run the investor-dashboard Parquet collectors and sync
 ```
 
 Section 11 of the architecture copies `apps/web` as zero-build ES modules. The market screens stay that app, synced from investor-dashboard `f6c4c1e` (theme tokens, styles, layout modules, and `safe-storage.js`). `frontend/hybrid.html` is the hybrid operations page and uses the same Industrial Dark tokens (`theme.js`, IBM Plex, `styles.css`).
@@ -81,6 +82,8 @@ make dash-import
 A full write-up, including prerequisites, the `chart_data` → `chart` rename, verification, and troubleshooting, is in [`docs/dash-import.md`](docs/dash-import.md).
 
 `make invdash-mirror` is a separate read-only copy for the Mac mini. It syncs `curated/macro_daily/`, `curated/release_calendar/`, `curated/releases/`, `serving/trend_metrics/`, and `serving/dashboard.json` into `/Users/ram/invdash-mirror` (override with `INVDASH_MIRROR_DIR`), keeping each S3 key as stored. The bucket name comes from `INVDASH_BUCKET`. The profile defaults to `invdash-mirror-ro`, and the region defaults to `us-west-1`. The sync writes a staging tree and flips the `current` symlink only after that tree is complete. It does not listen on a port. Host port 8080 stays reserved for Tilt. Keychain setup, the IAM policy template, and the launchd job are in [`docs/invdash-mirror.md`](docs/invdash-mirror.md).
+
+The Parquet collectors run in the same kind cluster as CronJobs and write a shared lake volume at `/var/lib/invdash/lake`. `make collect NAME=daily-prices` runs one collector. `make collect-list`, `make collect-seed`, `make collect-sync-dry-run`, and `make collect-sync` list the catalog, seed the lake, and upload Parquet. The collector image is pinned to an investor-dashboard commit (`INVDASH_REF`). Setup, the America/New_York schedule, and the Roles Anywhere sync are in [`docs/invdash-collectors.md`](docs/invdash-collectors.md). `make invdash-mirror` is unchanged.
 
 `tilt up` re-applies the local manifests and recreates the `hcd-deps` pods. SeaweedFS, DynamoDB, Firestore, and Cosmos keep data in memory or on an emptyDir, so a seed that ran before Tilt is wiped on those, and `make pf-emulators` forwards bound to the old pods stop. fake-gcs and Azurite keep their files on the kind node, so a pod restart keeps those two. Seed only after Tilt has created the emulator pods. If a later Tilt restart rolls the pods, run `make pf-emulators` again, then `make local-seed` (and `make dash-import` when SeaweedFS was recreated).
 

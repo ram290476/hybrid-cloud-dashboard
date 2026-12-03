@@ -42,3 +42,17 @@ local_resource(
     cmd = "bash -c 'set -a; source scripts/hcd-sync-env.sh; set +a; cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once'",
     deps = ["sync", "libs/merge", "scripts/hcd-sync-env.sh"],
 )
+
+# Parquet collectors. The image downloads the pinned investor-dashboard tree
+# during the build. CronJobs do not bind a port; 8080 stays the facade forward.
+docker_build(
+    "localhost:5001/hcd-data-jobs",
+    ".",
+    dockerfile = "deploy/collectors/Dockerfile",
+    only = [
+        "deploy/collectors/Dockerfile",
+        "scripts/invdash_collectors.py",
+        "scripts/invdash_lake_seed.py",
+        "scripts/invdash-mirror.py",
+    ],
+)

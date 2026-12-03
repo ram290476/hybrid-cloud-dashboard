@@ -1,0 +1,549 @@
+"""Collector schedules, chains, manifests, and the read-only seed.
+
+Account ids in this file are the all-zero placeholder, not a real account.
+"""
+
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = Path(__file__).resolve().parent
+COLLECTORS_DIR = ROOT / "deploy" / "overlays" / "local" / "collectors"
+
+# Placeholder only. The manifests must not contain an ARN.
+TRUST = "arn:aws:rolesanywhere:us-west-1:000000000000:trust-anchor/example"
+PROFILE_ARN = "arn:aws:rolesanywhere:us-west-1:000000000000:profile/example"
+ROLE_ARN = "arn:aws:iam::000000000000:role/example"
+
+CONTRACT_PREFIXES = (
+    "curated/prices_daily",
+    "curated/prices_hourly",
+    "curated/news_articles",
+    "curated/news_daily",
+    "curated/filings",
+    "curated/events",
+    "curated/events_daily",
+    "curated/contracts",
+    "curated/contract_opportunities",
+    "curated/macro_daily/source=fred",
+    "curated/fundamentals_quarterly",
+    "curated/company_metrics",
+    "curated/short_interest",
+    "curated/options_daily",
+    "curated/releases",
+    "curated/macro_daily/source=releases",
+    "curated/sec_filings",
+    "curated/fund_holdings",
+    "curated/manager_holdings",
+    "curated/fund_filings",
+    "curated/fund_universe",
+    "serving/trend_metrics",
+    "curated/ingestion_runs",
+)
+
+K8S_SCHEDULES = {
+    "daily-prices": "45 16 * * 1-5",
+    "hourly-prices": "5 10-16 * * 1-5",
+    "news-sentiment": "15 * * * 1-5",
+    "regulatory-feeds": "25 6-22 * * 1-5",
+    "gov-contracts": "45 17 * * 1-5",
+    "macro-daily": "0 7 * * 1-5",
+    "q1-fundamentals": "30 8 * * 1",
+    "short-interest": "30 18 * * 1-5",
+    "options-daily": "50 16 * * 1-5",
+    "backfill": "*/15 * * * *",
+    "price-reconcile": "15 19 * * 1-5",
+    "release-day": "35 6 * * 1-5",
+    "sec-filings": "0 6 * * 1-5",
+    "fund-filings": "0 7 * * 1-5",
+}
+
+
+def _load(name, filename):
+    path = SCRIPTS / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+collectors = _load("invdash_collectors", "invdash_collectors.py")
+seed = _load("invdash_lake_seed", "invdash_lake_seed.py")
+mirror = _load("invdash_mirror_for_collectors", "invdash-mirror.py")
+
+
+class FakeSTS:
+    def __init__(self, arn):
+        self.arn = arn
+
+    def get_caller_identity(self):
+        return {"Arn": self.arn, "Account": "000000000000", "UserId": "AIDAEXAMPLE"}
+
+
+class FakeS3:
+    def __init__(self, objects):
+        self.objects = objects
+        self.downloads = []
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        return self
+
+    def paginate(self, Bucket, Prefix, **kwargs):
+        matched = [{"Key": key} for key in sorted(self.objects) if key.startswith(Prefix)]
+        yield {"Contents": matched, "IsTruncated": False}
+
+    def download_file(self, bucket, key, filename):
+        self.downloads.append(key)
+        Path(filename).write_bytes(self.objects[key])
+
+    def put_object(self, **kwargs):
+        raise AssertionError("put_object")
+
+    def delete_object(self, **kwargs):
+        raise AssertionError("delete_object")
+
+
+def test_catalog_matches_the_contract():
+    names = [spec.name for spec in collectors.COLLECTORS]
+    assert names == [
+        "daily-prices",
+        "hourly-prices",
+        "news-sentiment",
+        "regulatory-feeds",
+        "gov-contracts",
+        "macro-daily",
+        "q1-fundamentals",
+        "q2-company-ir-extract",
+        "short-interest",
+        "options-daily",
+        "backfill",
+        "price-reconcile",
+        "release-day",
+        "sec-filings",
+        "fund-filings",
+        "trend-metrics",
+    ]
+    assert [spec.name for spec in collectors.scheduled()] == list(K8S_SCHEDULES)
+    for spec in collectors.scheduled():
+        assert collectors.k8s_schedule(spec) == K8S_SCHEDULES[spec.name]
+    assert collectors.BY_NAME["q2-company-ir-extract"].aws_schedule == ""
+    assert collectors.BY_NAME["trend-metrics"].aws_schedule == ""
+    assert collectors.api_key_env("alpaca-key-id") == "API_KEY_ALPACA_KEY_ID"
+    assert collectors.api_key_env("api-data-gov") == "API_KEY_API_DATA_GOV"
+    assert seed.PREFIXES == CONTRACT_PREFIXES
+    assert len(seed.PREFIXES) == 23
+
+
+def test_follow_ups_match_the_cadence_table():
+    assert collectors.follow_ups("daily-prices", {}) == ("release-day", "trend-metrics")
+    assert collectors.follow_ups("macro-daily", {}) == ("trend-metrics",)
+    assert collectors.follow_ups("price-reconcile", {}) == ("release-day", "trend-metrics")
+    assert collectors.follow_ups("release-day", {}) == ("trend-metrics",)
+    assert collectors.follow_ups("backfill", {"batches": 2}) == ("release-day", "trend-metrics")
+    assert collectors.follow_ups("backfill", {"batches": 0}) == ()
+    assert collectors.follow_ups("backfill", {"result": {"batches": "1"}}) == ("release-day", "trend-metrics")
+    assert collectors.follow_ups("hourly-prices", {"batches": 9}) == ()
+    assert collectors.follow_ups("q2-company-ir-extract", {"batches": 3}) == ()
+    assert collectors.follow_ups("trend-metrics", {}) == ()
+    assert "q2-company-ir-extract" not in collectors.FOLLOW_UPS
+
+
+def test_q2_stays_off_until_the_flag_is_set():
+    assert collectors.q2_blocked({})
+    assert "Q2C" in collectors.q2_blocked({})
+    assert collectors.q2_blocked({"INVDASH_Q2_EXTRACT_ENABLED": "false"})
+    assert collectors.q2_blocked({"INVDASH_Q2_EXTRACT_ENABLED": "true"}) is None
+
+
+def test_missing_inputs_name_the_env_vars():
+    missing = collectors.missing_inputs("daily-prices", {})
+    assert missing == ["API_KEY_ALPACA_KEY_ID", "API_KEY_ALPACA_SECRET_KEY"]
+    message = collectors.missing_inputs_message("daily-prices", missing)
+    assert "API_KEY_ALPACA_KEY_ID" in message
+    assert "secret-value" not in message
+    assert collectors.missing_inputs("sec-filings", {"SEC_USER_AGENT": "name email@example.com"}) == []
+    assert "SEC_USER_AGENT" in collectors.missing_inputs("fund-filings", {})
+    assert collectors.missing_inputs("trend-metrics", {}) == []
+
+
+def test_prepare_env_drops_scheduler_role_and_empty_watchlist():
+    prepared = collectors.prepare_collect_env(
+        {
+            "SCHEDULER_ROLE_ARN": TRUST,
+            "WATCHLIST_TICKERS": "   ",
+            "INVDASH_BUCKET": "",
+            "PATH": "/usr/bin",
+        }
+    )
+    assert "SCHEDULER_ROLE_ARN" not in prepared
+    assert "WATCHLIST_TICKERS" not in prepared
+    assert prepared["LAKE_BUCKET"] == "local"
+    assert prepared["AWS_EC2_METADATA_DISABLED"] == "true"
+    kept = collectors.prepare_collect_env({"WATCHLIST_TICKERS": "AAA,BBB", "LAKE_BUCKET": "already"})
+    assert kept["WATCHLIST_TICKERS"] == "AAA,BBB"
+    assert kept["LAKE_BUCKET"] == "already"
+
+
+def test_sync_preflight_fails_without_echoing_arns(tmp_path):
+    env = {
+        "INVDASH_RA_TRUST_ANCHOR_ARN": TRUST,
+        "INVDASH_RA_PROFILE_ARN": PROFILE_ARN,
+        "INVDASH_WRITE_ROLE_ARN": ROLE_ARN,
+    }
+    missing = collectors.sync_blockers(env, cert=tmp_path / "missing", key=tmp_path / "missing")
+    message = collectors.sync_block_message(missing)
+    assert "Roles Anywhere is not configured" in message
+    assert "invdash-ra-cert" in message
+    assert "example" not in message
+    assert "000000000000" not in message
+    cert = tmp_path / "certificate"
+    key = tmp_path / "private-key"
+    cert.write_text("cert")
+    key.write_text("key")
+    helper = tmp_path / "aws_signing_helper"
+    helper.write_text("#!/bin/sh\n")
+    assert collectors.sync_blockers(env, cert=cert, key=key, helper=helper) == []
+
+
+def test_write_profile_uses_the_signing_helper_and_refuses_delete():
+    rendered = collectors.render_write_profile(
+        trust_anchor=TRUST,
+        profile_arn=PROFILE_ARN,
+        role_arn=ROLE_ARN,
+    )
+    assert "[profile invdash-hybrido-parquet-write]" in rendered
+    assert "region = us-west-1" in rendered
+    assert "aws_signing_helper credential-process" in rendered
+    assert "--certificate /var/run/invdash-ra/certificate" in rendered
+    assert "--private-key /var/run/invdash-ra/private-key" in rendered
+    assert "--trust-anchor-arn " + TRUST in rendered
+    assert "--profile-arn " + PROFILE_ARN in rendered
+    assert "--role-arn " + ROLE_ARN in rendered
+    assert "--delete" not in rendered.split()
+    with pytest.raises(ValueError):
+        collectors.render_write_profile(
+            trust_anchor="arn with space",
+            profile_arn=PROFILE_ARN,
+            role_arn=ROLE_ARN,
+        )
+
+
+def test_sync_argv_has_no_delete():
+    argv = collectors.sync_argv(Path("/var/lib/invdash/lake"), dry_run=True)
+    assert argv[-1] == "--dry-run"
+    assert "--delete" not in argv
+    real = collectors.sync_argv(Path("/var/lib/invdash/lake"), dry_run=False)
+    assert "--dry-run" not in real
+    assert "--delete" not in real
+    assert "sync_parquet_to_lake.py" in real[1]
+
+
+def test_parse_collect_result_uses_the_last_collector_line():
+    stdout = '\n'.join(
+        [
+            '{"level":"info","message":"job_finished"}',
+            '{"collector": "daily-prices", "result": {"batches": 1, "rows_stored": 4}}',
+        ]
+    )
+    payload = collectors.parse_collect_result(stdout)
+    assert payload["result"]["batches"] == 1
+    assert collectors.batches_of(payload) == 1
+
+
+def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
+    assert (COLLECTORS_DIR / "workloads.yaml").read_text() == collectors.render_workloads()
+    assert (COLLECTORS_DIR / "configmap.yaml").read_text() == collectors.render_configmap()
+    assert (COLLECTORS_DIR / "pvc.yaml").read_text() == collectors.render_pvc()
+    assert (COLLECTORS_DIR / "pv.yaml").read_text() == collectors.render_pv()
+    docs = [doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc]
+    assert len(docs) == 15
+    names = {doc["metadata"]["name"] for doc in docs}
+    assert "invdash-q2-company-ir-extract" not in names
+    assert "invdash-trend-metrics" not in names
+    assert "invdash-sync" in names
+    for doc in docs:
+        assert doc["kind"] == "CronJob"
+        assert doc["spec"]["timeZone"] == "America/New_York"
+        assert doc["spec"]["concurrencyPolicy"] == "Forbid"
+        rendered = yaml.dump(doc)
+        assert "--delete" not in rendered
+        assert "containerPort" not in rendered
+        assert "8080" not in rendered
+        assert "arn:aws:" not in rendered
+        assert "SCHEDULER_ROLE_ARN" not in rendered
+    backfill = next(doc for doc in docs if doc["metadata"]["name"] == "invdash-backfill")
+    assert backfill["spec"]["schedule"] == "*/15 * * * *"
+    sync = next(doc for doc in docs if doc["metadata"]["name"] == "invdash-sync")
+    assert sync["spec"]["schedule"] == "40 * * * 1-5"
+    sync_text = yaml.dump(sync)
+    assert "invdash-ra-cert" in sync_text
+    assert "invdash-mirror-ro" not in sync_text
+    daily = next(doc for doc in docs if doc["metadata"]["name"] == "invdash-daily-prices")
+    daily_text = yaml.dump(daily)
+    assert "invdash-collector-keys" in daily_text
+    assert "invdash-ra-cert" not in daily_text
+    assert daily["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"] == [
+        "run",
+        "daily-prices",
+    ]
+
+
+def test_manual_jobs_split_read_and_write_credentials():
+    daily = yaml.safe_load(collectors.render_job("daily-prices"))
+    assert daily["metadata"]["name"] == "invdash-manual-daily-prices"
+    assert daily["metadata"]["namespace"] == "hcd"
+    seed_job = yaml.safe_load(collectors.render_job("seed"))
+    sync_job = yaml.safe_load(collectors.render_job("sync-dry-run"))
+    assert "invdash-mirror-ro" in yaml.dump(seed_job)
+    assert "invdash-ra-cert" not in yaml.dump(seed_job)
+    assert sync_job["spec"]["template"]["spec"]["containers"][0]["args"] == ["sync", "--dry-run"]
+    assert "invdash-ra-cert" in yaml.dump(sync_job)
+    assert "invdash-mirror-ro" not in yaml.dump(sync_job)
+    assert "8080" not in yaml.dump(daily)
+
+
+def test_kustomize_wires_the_pv_outside_the_namespace():
+    child = (COLLECTORS_DIR / "kustomization.yaml").read_text()
+    assert "namespace: hcd" in child
+    assert "pv.yaml" not in child
+    assert "secret.example.yaml" not in child
+    parent = (ROOT / "deploy" / "overlays" / "local" / "kustomization.yaml").read_text()
+    assert "collectors" in parent
+    assert "collectors/pv.yaml" in parent
+    example = (ROOT / "deploy" / "collectors" / "secret.example.yaml").read_text()
+    assert "REPLACE_ME" in example
+    assert "AKIA" not in example
+
+
+def test_seed_downloads_allowlisted_keys_and_leaves_local_extras(tmp_path):
+    objects = {
+        "curated/prices_daily/ticker=AAA/year=2026/prices.parquet": b"PAR1prices",
+        "curated/prices_daily/_backfill/state.json": b"{}",
+        "curated/macro_daily/source=fred/2026.parquet": b"PAR1fred",
+        "curated/macro_daily/other.parquet": b"PAR1other",
+        "curated/macro_daily/source=releases/2026.parquet": b"PAR1rel",
+        "serving/dashboard.json": b'{"no":1}',
+        "curated/release_calendar/2026.json": b"{}",
+        "serving/trend_metrics/a.parquet": b"PAR1trend",
+    }
+    extra = tmp_path / "curated" / "prices_daily" / "keep.parquet"
+    extra.parent.mkdir(parents=True)
+    extra.write_bytes(b"keep")
+    client = mirror.ReadOnlyS3(FakeS3(objects))
+    summary = seed.seed_lake(
+        tmp_path,
+        "example-bucket",
+        client,
+        FakeSTS("arn:aws:iam::000000000000:user/invdash-mirror-ro"),
+        mirror=mirror,
+    )
+    assert summary["files"] == 5
+    assert extra.read_bytes() == b"keep"
+    assert (tmp_path / "curated/prices_daily/ticker=AAA/year=2026/prices.parquet").read_bytes() == b"PAR1prices"
+    assert (tmp_path / "curated/prices_daily/_backfill/state.json").read_bytes() == b"{}"
+    assert not (tmp_path / "curated/macro_daily/other.parquet").exists()
+    assert not (tmp_path / "serving/dashboard.json").exists()
+    assert not (tmp_path / "curated/release_calendar/2026.json").exists()
+    assert (tmp_path / "serving/trend_metrics/a.parquet").is_file()
+    with pytest.raises(PermissionError):
+        client.delete_object(Bucket="example-bucket", Key="curated/prices_daily/a.parquet")
+    with pytest.raises(PermissionError):
+        client.put_object(Bucket="example-bucket", Key="x", Body=b"x")
+
+
+def test_seed_refuses_root_and_a_bad_key(tmp_path):
+    with pytest.raises(mirror.MirrorError):
+        seed.seed_lake(
+            tmp_path,
+            "example-bucket",
+            mirror.ReadOnlyS3(FakeS3({})),
+            FakeSTS("arn:aws:iam::000000000000:root"),
+            mirror=mirror,
+        )
+    bad = FakeS3({"curated/prices_daily/../secret.parquet": b"nope"})
+    with pytest.raises(mirror.MirrorError):
+        seed.seed_lake(tmp_path, "example-bucket", mirror.ReadOnlyS3(bad), FakeSTS("arn:aws:iam::000000000000:user/x"), mirror=mirror)
+
+
+def test_seed_preflight_and_profile_do_not_use_the_write_profile(tmp_path):
+    message = seed.seed_block_message(seed.seed_blockers({}, ro_dir=tmp_path))
+    assert "invdash-mirror-ro" in message
+    assert "invdash-hybrido-parquet-write" in message
+    assert "INVDASH_BUCKET" in message
+    assert seed.READ_PROFILE == "invdash-mirror-ro"
+    assert "invdash-hybrido-parquet-write" in seed.REFUSED_PROFILES
+    rendered = seed.render_read_profile(Path("/home/invdash/invdash-ro-credential-process"))
+    assert "invdash-mirror-ro" in rendered
+    assert "invdash-hybrido-parquet-write" not in rendered
+    assert "--delete" not in rendered
+
+
+def test_mirror_prefixes_and_make_target_stay():
+    assert mirror.PREFIXES == (
+        "curated/macro_daily/",
+        "curated/release_calendar/",
+        "curated/releases/",
+        "serving/trend_metrics/",
+        "serving/dashboard.json",
+    )
+    makefile = (ROOT / "Makefile").read_text()
+    assert "\ninvdash-mirror:\n\tpython3 scripts/invdash-mirror.py\n" in makefile
+
+
+def test_image_pin_is_shared_and_the_dockerfile_does_not_listen():
+    ref = collectors.INVDASH_REF
+    dockerfile = (ROOT / "deploy" / "collectors" / "Dockerfile").read_text()
+    makefile = (ROOT / "Makefile").read_text()
+    assert ref in dockerfile
+    assert ref in makefile
+    assert "EXPOSE" not in dockerfile
+    assert "8080" not in dockerfile
+    assert "aws_signing_helper" in dockerfile
+    tilt = (ROOT / "Tiltfile").read_text()
+    assert "localhost:5001/hcd-data-jobs" in tilt
+    assert 'port_forwards = "8080:8080"' in tilt
+
+
+def test_lake_summary_counts_parquet_only(tmp_path):
+    path = tmp_path / "curated" / "prices_daily" / "a.parquet"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"PAR1")
+    (tmp_path / "curated" / "prices_daily" / "note.json").write_text("{}")
+    text = collectors.lake_summary(tmp_path)
+    assert "curated/prices_daily parquet=1" in text
+    assert "total parquet=1" in text
+
+
+def test_secret_script_dry_run_hides_values(tmp_path):
+    env_file = tmp_path / "collectors.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "API_KEY_FRED=sentinel-fred-value",
+                "INVDASH_BUCKET=sentinel-bucket-value",
+                "WATCHLIST_TICKERS=sentinel-ticker-value",
+                "INVDASH_MIRROR_ACCESS_KEY_ID=sentinel-access-value",
+                "INVDASH_MIRROR_SECRET_ACCESS_KEY=sentinel-secret-value",
+                "",
+            ]
+        )
+    )
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text("CERT")
+    key.write_text("KEY")
+    env = os.environ.copy()
+    env.update(
+        {
+            "INVDASH_COLLECTORS_ENV": str(env_file),
+            "INVDASH_RA_CERT_FILE": str(cert),
+            "INVDASH_RA_KEY_FILE": str(key),
+            "HOME": str(tmp_path),
+        }
+    )
+    for name in (
+        "API_KEY_FRED",
+        "INVDASH_BUCKET",
+        "WATCHLIST_TICKERS",
+        "INVDASH_MIRROR_ACCESS_KEY_ID",
+        "INVDASH_MIRROR_SECRET_ACCESS_KEY",
+        "INVDASH_RA_TRUST_ANCHOR_ARN",
+        "INVDASH_RA_PROFILE_ARN",
+        "INVDASH_WRITE_ROLE_ARN",
+    ):
+        env.pop(name, None)
+    completed = subprocess.run(
+        ["bash", str(SCRIPTS / "invdash-collectors-secret.sh"), "--dry-run"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stderr
+    combined = completed.stdout + completed.stderr
+    for secret in (
+        "sentinel-fred-value",
+        "sentinel-bucket-value",
+        "sentinel-ticker-value",
+        "sentinel-access-value",
+        "sentinel-secret-value",
+        "CERT",
+    ):
+        assert secret not in combined
+    assert "secret invdash-collector-keys keys:" in completed.stdout
+    assert "API_KEY_FRED" in completed.stdout
+    assert "secret invdash-bucket-name keys:" in completed.stdout
+    assert "secret invdash-ra-cert keys: certificate private-key" in completed.stdout
+    assert "secret invdash-mirror-ro keys: access-key-id secret-access-key" in completed.stdout
+    assert "configmap invdash-collector-config key: WATCHLIST_TICKERS" in completed.stdout
+    assert "skip secret invdash-ra-config" in completed.stdout
+
+    partial = tmp_path / "partial.env"
+    partial.write_text("INVDASH_MIRROR_ACCESS_KEY_ID=sentinel-access-value\n")
+    partial_env = env.copy()
+    partial_env["INVDASH_COLLECTORS_ENV"] = str(partial)
+    partial_env.pop("INVDASH_RA_CERT_FILE", None)
+    partial_env.pop("INVDASH_RA_KEY_FILE", None)
+    refused = subprocess.run(
+        ["bash", str(SCRIPTS / "invdash-collectors-secret.sh"), "--dry-run"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=partial_env,
+    )
+    assert refused.returncode == 1
+    assert "needs both" in refused.stderr
+    assert "sentinel-access-value" not in refused.stdout + refused.stderr
+
+
+def test_secret_script_refuses_command_substitution(tmp_path):
+    env_file = tmp_path / "collectors.env"
+    env_file.write_text("API_KEY_FRED=$(echo pwned-value)\n")
+    env = os.environ.copy()
+    env["INVDASH_COLLECTORS_ENV"] = str(env_file)
+    env["HOME"] = str(tmp_path)
+    env.pop("API_KEY_FRED", None)
+    completed = subprocess.run(
+        ["bash", str(SCRIPTS / "invdash-collectors-secret.sh"), "--dry-run"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode == 1
+    assert "command substitution" in completed.stderr
+    assert "pwned-value" not in completed.stdout + completed.stderr
+
+
+def test_no_live_account_material_in_the_collector_tree():
+    banned_account = "3086" + "39168050"
+    roots = [
+        ROOT / "scripts" / "invdash_collectors.py",
+        ROOT / "scripts" / "invdash_lake_seed.py",
+        ROOT / "scripts" / "invdash-collectors-secret.sh",
+        ROOT / "deploy" / "collectors",
+        ROOT / "deploy" / "overlays" / "local" / "collectors",
+        ROOT / "docs" / "invdash-collectors.md",
+        ROOT / "Tiltfile",
+        ROOT / "Makefile",
+    ]
+    files = []
+    for path in roots:
+        if path.is_dir():
+            files.extend(item for item in path.rglob("*") if item.is_file())
+        else:
+            files.append(path)
+    for path in files:
+        text = path.read_text()
+        assert banned_account not in text
+        assert "AKIA" not in text
+        assert "arn:aws:" not in text
+        assert "invdash-lake-" not in text or path.name == "kustomization.yaml"

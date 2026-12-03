@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-ls collect-secrets collect-render
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -13,7 +13,7 @@ test-go:
 	cd sync && go test ./...
 
 test-python:
-	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_invdash_mirror.py -q
+	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_invdash_mirror.py scripts/test_invdash_collectors.py -q
 
 test-dotnet:
 	$(DOTNET) test backends/dotnet-azure/tests/DashboardApi.Tests/DashboardApi.Tests.csproj --nologo
@@ -47,15 +47,60 @@ dash-import:
 invdash-mirror:
 	python3 scripts/invdash-mirror.py
 
+# Parquet collectors on kind cluster hcd. Schedules live in
+# deploy/overlays/local/collectors. Host port 8080 stays the facade.
+collect-list:
+	python3 scripts/invdash_collectors.py list
+
+collect-list-image:
+	docker run --rm --entrypoint python3 hcd-data-jobs:ci services/data-jobs/scripts/local_collect.py list
+
+collect-render:
+	python3 scripts/invdash_collectors.py render deploy/overlays/local/collectors
+
+collect-secrets:
+	bash scripts/invdash-collectors-secret.sh
+
+collect:
+	@set -eu; \
+	test -n "$(NAME)" || { echo "usage: make collect NAME=daily-prices" >&2; exit 1; }; \
+	job="invdash-manual-$(NAME)"; \
+	python3 scripts/invdash_collectors.py job "$(NAME)" > /tmp/invdash-manual-job.yaml; \
+	kubectl --context "$(KUBE_CONTEXT)" -n hcd delete job "$$job" --ignore-not-found; \
+	kubectl --context "$(KUBE_CONTEXT)" apply -f /tmp/invdash-manual-job.yaml; \
+	rm -f /tmp/invdash-manual-job.yaml; \
+	if ! kubectl --context "$(KUBE_CONTEXT)" -n hcd wait --for=condition=complete "job/$$job" --timeout="$(TIMEOUT)"s; then \
+	  kubectl --context "$(KUBE_CONTEXT)" -n hcd logs "job/$$job" || true; \
+	  exit 1; \
+	fi
+
+collect-seed:
+	@$(MAKE) collect NAME=seed TIMEOUT=21600
+
+collect-sync:
+	@$(MAKE) collect NAME=sync TIMEOUT=7200
+
+collect-sync-dry-run:
+	@$(MAKE) collect NAME=sync-dry-run TIMEOUT=7200
+
+collect-ls:
+	@$(MAKE) collect NAME=ls TIMEOUT=300
+
 sync-status:
 	@set -a && . ./scripts/hcd-sync-env.sh && set +a && cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once
 
 # HashiCorp Terraform is the infrastructure tool. Each root sets
 # required_version >= 1.6.0. CI installs Terraform 1.9.8. Validate only.
-# Build the two images whose Dockerfiles copy libs/otellog. No registry push.
+# Build the images CI checks. No registry push and no deploy.
+# INVDASH_REF pins the investor-dashboard tree inside hcd-data-jobs.
+# The default is the head of investor-dashboard pull request 339.
+INVDASH_REF ?= d90b905857eaf120f2a539acbd311688753ebc74
+KUBE_CONTEXT ?= kind-hcd
+TIMEOUT ?= 3600
 images:
 	docker build -f facade/Dockerfile -t hcd-facade:ci .
 	docker build -f backends/go-gcp/Dockerfile -t hcd-go-gcp:ci .
+	docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t hcd-data-jobs:ci .
 
 terraform-validate:
 	@set -e; for dir in infra/terraform/gcp infra/terraform/aws infra/terraform/azure infra/terraform/cloudflare infra/terraform/aws/modules/lambda-url infra/terraform/labs/eks infra/terraform/labs/aks infra/terraform/labs/gke; do \

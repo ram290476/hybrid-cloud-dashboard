@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: invdash-collector-config
+  labels:
+    app: invdash-collector
+data:
+  # Matches investor-dashboard var.enable_options_daily (default true).
+  OPTIONS_ENABLED: "true"
+  # Matches var.max_user_tickers.
+  MAX_USER_TICKERS: "25"
+  BACKFILL_YEARS: "5"
+  BACKFILL_BATCH_DAYS: "90"
+  BACKFILL_MAX_BATCHES: "5"
+  AWS_DEFAULT_REGION: us-west-1
+  AWS_EC2_METADATA_DISABLED: "true"
+  # Stays false until the AWS job:Q2C?partial rule is disabled.
+  INVDASH_Q2_EXTRACT_ENABLED: "false"
+  # Empty means the collector scans prefs. Set every watchlist symbol here, comma-separated.
+  WATCHLIST_TICKERS: ""
+  POWERTOOLS_TRACE_DISABLED: "true"
+  POWERTOOLS_SERVICE_NAME: invdash
+  POWERTOOLS_METRICS_NAMESPACE: InvestorDashboard
+  LAKE_DIR: /var/lib/invdash/lake
