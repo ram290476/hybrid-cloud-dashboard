@@ -5,3 +5,7 @@ resources:
   - app
   - gateway
   - observability
+  - collectors
+  # Cluster-scoped. The collectors kustomization sets namespace hcd, which a
+  # PersistentVolume cannot carry, so the PV stays beside that kustomization.
+  - collectors/pv.yaml

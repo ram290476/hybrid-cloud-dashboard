@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+"""Hybrido schedules, chains, and manifests for the investor-dashboard collectors.
+
+The collector code lives in investor-dashboard. This module is the companion
+side: America/New_York CronJobs, one-level follow-up runs, the upward sync
+preflight, and the Kubernetes manifests. It does not contain credentials,
+account ids, or bucket names.
+
+Image pin (investor-dashboard PR #339 head, branch cursor/hybrido-local-parquet-0600).
+After that pull request merges, point INVDASH_REF at the merge commit on main.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+_SCRIPTS = Path(__file__).resolve().parent
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+import invdash_lake_seed as seed  # noqa: E402
+
+INVDASH_REF = "d90b905857eaf120f2a539acbd311688753ebc74"
+INVDASH_REPO = "https://github.com/ram290476/investor-dashboard"
+IMAGE = "localhost:5001/hcd-data-jobs:dev"
+LAKE_MOUNT = "/var/lib/invdash/lake"
+TIMEZONE = "America/New_York"
+WRITE_PROFILE = "invdash-hybrido-parquet-write"
+REGION = "us-west-1"
+SIGNING_HELPER = "/usr/local/bin/aws_signing_helper"
+CERT_PATH = Path("/var/run/invdash-ra/certificate")
+KEY_PATH = Path("/var/run/invdash-ra/private-key")
+REPO_ROOT = Path(os.environ.get("INVDASH_REPO_ROOT") or "/opt/investor-dashboard")
+SYNC_SCHEDULE = "40 * * * 1-5"
+NAMESPACE = "hcd"
+
+# API key names copied from local_collect.COLLECTORS. Hyphens become underscores.
+API_KEY_NAMES = (
+    "alpaca-key-id",
+    "alpaca-secret-key",
+    "finnhub",
+    "alpha-vantage",
+    "massive",
+    "api-data-gov",
+    "sam-gov",
+    "fred",
+    "finra-client-id",
+    "finra-client-secret",
+    "bls",
+    "bea",
+    "census",
+)
+
+
+class Collector:
+    def __init__(
+        self,
+        name,
+        job_id,
+        aws_schedule,
+        api_keys=(),
+        needs_sec_ua=False,
+        active_deadline_seconds=3600,
+        starting_deadline_seconds=3600,
+    ):
+        self.name = name
+        self.job_id = job_id
+        self.aws_schedule = aws_schedule
+        self.api_keys = tuple(api_keys)
+        self.needs_sec_ua = needs_sec_ua
+        self.active_deadline_seconds = active_deadline_seconds
+        self.starting_deadline_seconds = starting_deadline_seconds
+
+
+# Order matches the investor-dashboard cadence table.
+COLLECTORS: tuple[Collector, ...] = (
+    Collector("daily-prices", "D4", "cron(45 16 ? * MON-FRI *)", ("alpaca-key-id", "alpaca-secret-key")),
+    Collector(
+        "hourly-prices",
+        "H1",
+        "cron(5 10-16 ? * MON-FRI *)",
+        ("alpaca-key-id", "alpaca-secret-key", "finnhub", "alpha-vantage"),
+    ),
+    Collector(
+        "news-sentiment",
+        "H2",
+        "cron(15 * ? * MON-FRI *)",
+        ("finnhub", "alpha-vantage", "massive"),
+    ),
+    Collector("regulatory-feeds", "H3", "cron(25 6-22 ? * MON-FRI *)", ("api-data-gov",)),
+    Collector("gov-contracts", "D5", "cron(45 17 ? * MON-FRI *)", ("sam-gov",)),
+    Collector("macro-daily", "D1", "cron(0 7 ? * MON-FRI *)", ("fred",)),
+    Collector("q1-fundamentals", "Q1", "cron(30 8 ? * MON *)"),
+    Collector("q2-company-ir-extract", "Q2X", "", needs_sec_ua=True),
+    Collector(
+        "short-interest",
+        "SHORT",
+        "cron(30 18 ? * MON-FRI *)",
+        ("finra-client-id", "finra-client-secret"),
+    ),
+    Collector(
+        "options-daily",
+        "OPTIONS",
+        "cron(50 16 ? * MON-FRI *)",
+        ("alpaca-key-id", "alpaca-secret-key"),
+    ),
+    Collector("backfill", "BACKFILL", "rate(15 minutes)", starting_deadline_seconds=600),
+    Collector("price-reconcile", "RECONCILE", "cron(15 19 ? * MON-FRI *)"),
+    Collector(
+        "release-day",
+        "M1",
+        "cron(35 6 ? * MON-FRI *)",
+        ("bls", "bea", "census", "fred"),
+    ),
+    Collector("sec-filings", "SEC", "cron(0 6 ? * MON-FRI *)", needs_sec_ua=True),
+    Collector("fund-filings", "FUND", "cron(0 7 ? * MON-FRI *)", needs_sec_ua=True),
+    Collector("trend-metrics", "TREND", ""),
+)
+
+# One level only. release-day inside this list does not schedule another release-day.
+FOLLOW_UPS = {
+    "daily-prices": ("release-day", "trend-metrics"),
+    "macro-daily": ("trend-metrics",),
+    "price-reconcile": ("release-day", "trend-metrics"),
+    "release-day": ("trend-metrics",),
+}
+
+BY_NAME = {spec.name: spec for spec in COLLECTORS}
+
+
+def api_key_env(name: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in name).upper()
+    return f"API_KEY_{cleaned}"
+
+
+def aws_schedule_to_k8s(expr: str) -> str:
+    """EventBridge cron or rate to a five-field Kubernetes cron, minute hour day month dow."""
+    text = expr.strip()
+    if text == "rate(15 minutes)":
+        return "*/15 * * * *"
+    if not (text.startswith("cron(") and text.endswith(")")):
+        raise ValueError(f"unsupported schedule: {expr}")
+    fields = text[len("cron(") : -1].split()
+    if len(fields) != 6:
+        raise ValueError(f"unsupported schedule: {expr}")
+    minute, hour, dom, month, dow, year = fields
+    if dom != "?" or month != "*" or year != "*":
+        raise ValueError(f"unsupported schedule: {expr}")
+    if dow == "MON-FRI":
+        dow = "1-5"
+    elif dow == "MON":
+        dow = "1"
+    elif dow == "*":
+        pass
+    else:
+        raise ValueError(f"unsupported day-of-week: {expr}")
+    return f"{minute} {hour} * * {dow}"
+
+
+def k8s_schedule(spec: Collector) -> str:
+    if not spec.aws_schedule:
+        raise ValueError(f"{spec.name} has no schedule")
+    return aws_schedule_to_k8s(spec.aws_schedule)
+
+
+def scheduled() -> tuple[Collector, ...]:
+    return tuple(spec for spec in COLLECTORS if spec.aws_schedule)
+
+
+def batches_of(result) -> int:
+    if not isinstance(result, dict):
+        return 0
+    raw = result.get("batches")
+    if raw is None and isinstance(result.get("result"), dict):
+        raw = result["result"].get("batches")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def follow_ups(name: str, result) -> tuple[str, ...]:
+    if name == "backfill":
+        if batches_of(result) > 0:
+            return ("release-day", "trend-metrics")
+        return ()
+    return FOLLOW_UPS.get(name, ())
+
+
+def q2_block_message() -> str:
+    return (
+        "q2-company-ir-extract is not scheduled. Q2C still runs on AWS and the "
+        "job:Q2C?partial rule still starts extract there. Set INVDASH_Q2_EXTRACT_ENABLED=true "
+        "only after that rule is disabled, then run make collect NAME=q2-company-ir-extract. "
+        "See docs/invdash-collectors.md."
+    )
+
+
+def q2_blocked(env: dict | None = None) -> str | None:
+    env = os.environ if env is None else env
+    if env.get("INVDASH_Q2_EXTRACT_ENABLED", "").strip().lower() == "true":
+        return None
+    return q2_block_message()
+
+
+def missing_inputs(name: str, env: dict | None = None) -> list[str]:
+    spec = BY_NAME[name]
+    env = os.environ if env is None else env
+    missing = []
+    for key in spec.api_keys:
+        var = api_key_env(key)
+        if not (env.get(var) or "").strip():
+            missing.append(var)
+    if spec.needs_sec_ua and not (env.get("SEC_USER_AGENT") or "").strip():
+        missing.append("SEC_USER_AGENT")
+    return missing
+
+
+def missing_inputs_message(name: str, missing: list[str]) -> str:
+    return (
+        f"invdash collect {name} cannot start: missing {', '.join(missing)}. "
+        "Create Secret invdash-collector-keys with make collect-secrets. "
+        "See docs/invdash-collectors.md."
+    )
+
+
+def sync_blockers(
+    env: dict | None = None,
+    cert: Path = CERT_PATH,
+    key: Path = KEY_PATH,
+    helper: Path = Path(SIGNING_HELPER),
+) -> list[str]:
+    env = os.environ if env is None else env
+    missing = []
+    if not helper.is_file():
+        missing.append(f"aws_signing_helper at {helper}")
+    if not cert.is_file() or cert.stat().st_size == 0:
+        missing.append("Secret invdash-ra-cert key certificate mounted at /var/run/invdash-ra/certificate")
+    if not key.is_file() or key.stat().st_size == 0:
+        missing.append("Secret invdash-ra-cert key private-key mounted at /var/run/invdash-ra/private-key")
+    for var in ("INVDASH_RA_TRUST_ANCHOR_ARN", "INVDASH_RA_PROFILE_ARN", "INVDASH_WRITE_ROLE_ARN"):
+        if not (env.get(var) or "").strip():
+            missing.append(var)
+    return missing
+
+
+def sync_block_message(missing: list[str]) -> str:
+    return (
+        "invdash sync cannot start: Roles Anywhere is not configured ("
+        + "; ".join(missing)
+        + "). Create Secret invdash-ra-cert from the certificate and private key files, "
+        "and Secret invdash-ra-config with INVDASH_RA_TRUST_ANCHOR_ARN, "
+        "INVDASH_RA_PROFILE_ARN, and INVDASH_WRITE_ROLE_ARN (make collect-secrets). "
+        "See docs/invdash-collectors.md. No upload was attempted."
+    )
+
+
+def _reject_config_token(label: str, value: str) -> str:
+    if not value or not value.strip():
+        raise ValueError(f"{label} is empty")
+    if any(ch.isspace() for ch in value) or any(ch in value for ch in "\"'`$"):
+        raise ValueError(f"{label} has characters that cannot go in the AWS config")
+    return value.strip()
+
+
+def render_write_profile(
+    cert: str = str(CERT_PATH),
+    key: str = str(KEY_PATH),
+    trust_anchor: str = "",
+    profile_arn: str = "",
+    role_arn: str = "",
+) -> str:
+    """AWS config for the write profile. Caller passes runtime values; nothing here is a real ARN."""
+    trust_anchor = _reject_config_token("INVDASH_RA_TRUST_ANCHOR_ARN", trust_anchor)
+    profile_arn = _reject_config_token("INVDASH_RA_PROFILE_ARN", profile_arn)
+    role_arn = _reject_config_token("INVDASH_WRITE_ROLE_ARN", role_arn)
+    cert = _reject_config_token("certificate", cert)
+    key = _reject_config_token("private-key", key)
+    command = (
+        f"{SIGNING_HELPER} credential-process"
+        f" --certificate {cert}"
+        f" --private-key {key}"
+        f" --trust-anchor-arn {trust_anchor}"
+        f" --profile-arn {profile_arn}"
+        f" --role-arn {role_arn}"
+    )
+    if "--delete" in command.split():
+        raise ValueError("refusing to render a config that deletes objects")
+    return f"[profile {WRITE_PROFILE}]\nregion = {REGION}\ncredential_process = {command}\n"
+
+
+def sync_argv(lake_dir: Path, dry_run: bool) -> list[str]:
+    argv = [
+        sys.executable,
+        "services/data-jobs/scripts/sync_parquet_to_lake.py",
+        "--lake-dir",
+        str(lake_dir),
+    ]
+    if dry_run:
+        argv.append("--dry-run")
+    if "--delete" in argv or any(arg.startswith("--delete") for arg in argv):
+        raise RuntimeError("refusing to build a sync command that deletes objects")
+    return argv
+
+
+def prepare_collect_env(env: dict | None = None) -> dict:
+    """Environment for one local_collect invocation. SCHEDULER_ROLE_ARN stays unset."""
+    base = os.environ if env is None else env
+    prepared = dict(base)
+    prepared.pop("SCHEDULER_ROLE_ARN", None)
+    if not (prepared.get("WATCHLIST_TICKERS") or "").strip():
+        prepared.pop("WATCHLIST_TICKERS", None)
+    bucket = (prepared.get("LAKE_BUCKET") or "").strip() or (prepared.get("INVDASH_BUCKET") or "").strip()
+    prepared["LAKE_BUCKET"] = bucket or "local"
+    prepared["AWS_EC2_METADATA_DISABLED"] = "true"
+    prepared.setdefault("AWS_DEFAULT_REGION", REGION)
+    prepared["PYTHONUNBUFFERED"] = "1"
+    prepared["PYTHONDONTWRITEBYTECODE"] = "1"
+    return prepared
+
+
+def parse_collect_result(stdout: str) -> dict:
+    for line in reversed(stdout.splitlines()):
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and "collector" in payload and "result" in payload:
+            return payload
+    raise RuntimeError("collector output had no result JSON")
+
+
+def lake_summary(lake_dir: Path) -> str:
+    lines = []
+    total = 0
+    for prefix in seed.PREFIXES:
+        root = lake_dir / prefix
+        count = 0
+        if root.is_dir():
+            count = sum(1 for path in root.rglob("*.parquet") if path.is_file())
+        total += count
+        lines.append(f"{prefix} parquet={count}")
+    lines.append(f"total parquet={total}")
+    return "\n".join(lines) + "\n"
+
+
+def _indent(text: str, spaces: int) -> str:
+    pad = " " * spaces
+    return "\n".join(pad + line if line else line for line in text.splitlines())
+
+
+def _env_from_yaml(mode: str) -> str:
+    refs = [("configMapRef", "invdash-collector-config", False)]
+    if mode == "collect":
+        refs.append(("secretRef", "invdash-collector-keys", True))
+    elif mode == "sync":
+        refs.append(("secretRef", "invdash-ra-config", True))
+    elif mode == "seed":
+        refs.append(("secretRef", "invdash-bucket-name", True))
+    lines = ["envFrom:"]
+    for kind, name, optional in refs:
+        lines.append(f"- {kind}:")
+        lines.append(f"    name: {name}")
+        if optional:
+            lines.append("    optional: true")
+    return "\n".join(lines)
+
+
+def _volumes_yaml(mode: str) -> tuple[str, str]:
+    mounts = [
+        "volumeMounts:",
+        "- name: lake",
+        f"  mountPath: {LAKE_MOUNT}",
+        "- name: home",
+        "  mountPath: /home/invdash",
+        "- name: tmp",
+        "  mountPath: /tmp",
+    ]
+    volumes = [
+        "volumes:",
+        "- name: lake",
+        "  persistentVolumeClaim:",
+        "    claimName: invdash-lake",
+        "- name: home",
+        "  emptyDir: {}",
+        "- name: tmp",
+        "  emptyDir: {}",
+    ]
+    if mode == "sync":
+        mounts.extend(
+            [
+                "- name: ra",
+                "  mountPath: /var/run/invdash-ra",
+                "  readOnly: true",
+            ]
+        )
+        volumes.extend(
+            [
+                "- name: ra",
+                "  secret:",
+                "    secretName: invdash-ra-cert",
+                "    optional: true",
+                "    items:",
+                "    - key: certificate",
+                "      path: certificate",
+                "    - key: private-key",
+                "      path: private-key",
+            ]
+        )
+    elif mode == "seed":
+        mounts.extend(
+            [
+                "- name: ro",
+                "  mountPath: /var/run/invdash-ro",
+                "  readOnly: true",
+            ]
+        )
+        volumes.extend(
+            [
+                "- name: ro",
+                "  secret:",
+                "    secretName: invdash-mirror-ro",
+                "    optional: true",
+                "    items:",
+                "    - key: access-key-id",
+                "      path: access-key-id",
+                "    - key: secret-access-key",
+                "      path: secret-access-key",
+            ]
+        )
+    return "\n".join(mounts), "\n".join(volumes)
+
+
+def _resources_yaml(mode: str) -> str:
+    if mode == "collect":
+        return "\n".join(
+            [
+                "resources:",
+                "  requests:",
+                "    cpu: 100m",
+                "    memory: 512Mi",
+                "  limits:",
+                '    cpu: "1"',
+                "    memory: 2Gi",
+            ]
+        )
+    return "\n".join(
+        [
+            "resources:",
+            "  requests:",
+            "    cpu: 50m",
+            "    memory: 256Mi",
+            "  limits:",
+            "    cpu: 500m",
+            "    memory: 1Gi",
+        ]
+    )
+
+
+def _container_yaml(mode: str, args: list[str]) -> str:
+    arg_lines = ["args:"] + [f"- {json.dumps(arg)}" for arg in args]
+    mounts, _volumes = _volumes_yaml(mode)
+    body = "\n".join(
+        [
+            "- name: task",
+            f"  image: {IMAGE}",
+            "  imagePullPolicy: IfNotPresent",
+            _indent(_env_from_yaml(mode), 2),
+            "  env:",
+            "  - name: HOME",
+            "    value: /home/invdash",
+            "  - name: LAKE_DIR",
+            f"    value: {LAKE_MOUNT}",
+            "  - name: AWS_EC2_METADATA_DISABLED",
+            '    value: "true"',
+            "  - name: AWS_DEFAULT_REGION",
+            f"    value: {REGION}",
+            "  - name: PYTHONUNBUFFERED",
+            '    value: "1"',
+            "  - name: PYTHONDONTWRITEBYTECODE",
+            '    value: "1"',
+            *_indent("\n".join(arg_lines), 2).splitlines(),
+            _indent(mounts, 2),
+            _indent(_resources_yaml(mode), 2),
+            "  securityContext:",
+            "    runAsNonRoot: true",
+            "    runAsUser: 65532",
+            "    runAsGroup: 65532",
+            "    allowPrivilegeEscalation: false",
+            "    readOnlyRootFilesystem: true",
+            "    capabilities:",
+            "      drop: [\"ALL\"]",
+        ]
+    )
+    return body
+
+
+def _init_yaml() -> str:
+    return "\n".join(
+        [
+            "initContainers:",
+            "- name: lake-perms",
+            f"  image: {IMAGE}",
+            "  imagePullPolicy: IfNotPresent",
+            "  command: [\"sh\", \"-c\", \"mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake\"]",
+            "  volumeMounts:",
+            "  - name: lake",
+            f"    mountPath: {LAKE_MOUNT}",
+            "  securityContext:",
+            "    runAsUser: 0",
+            "    allowPrivilegeEscalation: false",
+        ]
+    )
+
+
+def _pod_spec(mode: str, args: list[str], deadline: int) -> str:
+    _mounts, volumes = _volumes_yaml(mode)
+    return "\n".join(
+        [
+            f"activeDeadlineSeconds: {deadline}",
+            "template:",
+            "  metadata:",
+            "    labels:",
+            "      app: invdash-collector",
+            f"      invdash.collector/mode: {mode}",
+            "  spec:",
+            "    restartPolicy: Never",
+            _indent(_init_yaml(), 4),
+            "    securityContext:",
+            "      fsGroup: 65532",
+            "      seccompProfile:",
+            "        type: RuntimeDefault",
+            "    containers:",
+            _indent(_container_yaml(mode, args), 4),
+            _indent(volumes, 4),
+        ]
+    )
+
+
+def render_cronjob(spec: Collector) -> str:
+    schedule = k8s_schedule(spec)
+    body = _pod_spec("collect", ["run", spec.name], spec.active_deadline_seconds)
+    return "\n".join(
+        [
+            "apiVersion: batch/v1",
+            "kind: CronJob",
+            "metadata:",
+            f"  name: invdash-{spec.name}",
+            "  labels:",
+            "    app: invdash-collector",
+            f"    invdash.collector/name: {spec.name}",
+            f"    invdash.collector/job-id: {spec.job_id}",
+            "spec:",
+            f"  timeZone: {TIMEZONE}",
+            f"  schedule: {json.dumps(schedule)}",
+            "  concurrencyPolicy: Forbid",
+            "  successfulJobsHistoryLimit: 1",
+            "  failedJobsHistoryLimit: 2",
+            f"  startingDeadlineSeconds: {spec.starting_deadline_seconds}",
+            "  jobTemplate:",
+            "    spec:",
+            "      backoffLimit: 1",
+            "      ttlSecondsAfterFinished: 86400",
+            _indent(body, 6),
+        ]
+    )
+
+
+def render_sync_cronjob() -> str:
+    body = _pod_spec("sync", ["sync"], 7200)
+    return "\n".join(
+        [
+            "apiVersion: batch/v1",
+            "kind: CronJob",
+            "metadata:",
+            "  name: invdash-sync",
+            "  labels:",
+            "    app: invdash-collector",
+            "    invdash.collector/name: sync",
+            "spec:",
+            f"  timeZone: {TIMEZONE}",
+            f"  schedule: {json.dumps(SYNC_SCHEDULE)}",
+            "  concurrencyPolicy: Forbid",
+            "  successfulJobsHistoryLimit: 1",
+            "  failedJobsHistoryLimit: 2",
+            "  startingDeadlineSeconds: 3600",
+            "  jobTemplate:",
+            "    spec:",
+            "      backoffLimit: 1",
+            "      ttlSecondsAfterFinished: 86400",
+            _indent(body, 6),
+        ]
+    )
+
+
+def render_workloads() -> str:
+    header = "\n".join(
+        [
+            "# Generated by scripts/invdash_collectors.py. Regenerate with make collect-render.",
+            f"# investor-dashboard pin {INVDASH_REF}",
+            "# CronJob timeZone is America/New_York. Kubernetes has no year field and no '?'.",
+            "# Sync is hourly at minute 40 on weekdays. The investor-dashboard contract does not set that cadence.",
+            "# trend-metrics and q2-company-ir-extract have no CronJob.",
+        ]
+    )
+    docs = [render_sync_cronjob()]
+    docs.extend(render_cronjob(spec) for spec in scheduled())
+    return header + "\n" + "\n---\n".join(docs) + "\n"
+
+
+def manual_job_name(kind: str) -> str:
+    if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "seed", "ls"}:
+        raise SystemExit(f"unknown job {kind}")
+    return f"invdash-manual-{kind}"
+
+
+def render_job(kind: str) -> str:
+    """One-shot Job for make collect / collect-seed / collect-sync."""
+    name = manual_job_name(kind)
+    if kind in BY_NAME:
+        mode = "collect"
+        args = ["run", kind]
+        deadline = BY_NAME[kind].active_deadline_seconds
+        label = kind
+    elif kind == "sync":
+        mode, args, deadline, label = "sync", ["sync"], 7200, "sync"
+    elif kind == "sync-dry-run":
+        mode, args, deadline, label = "sync", ["sync", "--dry-run"], 7200, "sync-dry-run"
+    elif kind == "seed":
+        mode, args, deadline, label = "seed", ["seed"], 21600, "seed"
+    elif kind == "ls":
+        mode, args, deadline, label = "collect", ["ls"], 300, "ls"
+    else:
+        raise SystemExit(f"unknown job {kind}")
+    body = _pod_spec(mode, args, deadline)
+    return "\n".join(
+        [
+            "apiVersion: batch/v1",
+            "kind: Job",
+            "metadata:",
+            f"  name: {name}",
+            f"  namespace: {NAMESPACE}",
+            "  labels:",
+            "    app: invdash-collector",
+            f"    invdash.collector/name: {label}",
+            "spec:",
+            "  backoffLimit: 1",
+            "  ttlSecondsAfterFinished: 86400",
+            _indent(body, 2),
+            "",
+        ]
+    )
+
+
+def render_configmap() -> str:
+    return "\n".join(
+        [
+            "apiVersion: v1",
+            "kind: ConfigMap",
+            "metadata:",
+            "  name: invdash-collector-config",
+            "  labels:",
+            "    app: invdash-collector",
+            "data:",
+            "  # Matches investor-dashboard var.enable_options_daily (default true).",
+            '  OPTIONS_ENABLED: "true"',
+            "  # Matches var.max_user_tickers.",
+            '  MAX_USER_TICKERS: "25"',
+            '  BACKFILL_YEARS: "5"',
+            '  BACKFILL_BATCH_DAYS: "90"',
+            '  BACKFILL_MAX_BATCHES: "5"',
+            f"  AWS_DEFAULT_REGION: {REGION}",
+            '  AWS_EC2_METADATA_DISABLED: "true"',
+            "  # Stays false until the AWS job:Q2C?partial rule is disabled.",
+            '  INVDASH_Q2_EXTRACT_ENABLED: "false"',
+            "  # Empty means the collector scans prefs. Set every watchlist symbol here, comma-separated.",
+            '  WATCHLIST_TICKERS: ""',
+            '  POWERTOOLS_TRACE_DISABLED: "true"',
+            "  POWERTOOLS_SERVICE_NAME: invdash",
+            "  POWERTOOLS_METRICS_NAMESPACE: InvestorDashboard",
+            f"  LAKE_DIR: {LAKE_MOUNT}",
+            "",
+        ]
+    )
+
+
+def render_pvc() -> str:
+    return "\n".join(
+        [
+            "apiVersion: v1",
+            "kind: PersistentVolumeClaim",
+            "metadata:",
+            "  name: invdash-lake",
+            "  labels:",
+            "    app: invdash-collector",
+            "spec:",
+            "  accessModes: [\"ReadWriteOnce\"]",
+            "  storageClassName: invdash-lake",
+            "  volumeName: invdash-lake",
+            "  resources:",
+            "    requests:",
+            "      storage: 20Gi",
+            "",
+        ]
+    )
+
+
+def render_pv() -> str:
+    return "\n".join(
+        [
+            "apiVersion: v1",
+            "kind: PersistentVolume",
+            "metadata:",
+            "  name: invdash-lake",
+            "  labels:",
+            "    app: invdash-collector",
+            "spec:",
+            "  capacity:",
+            "    storage: 20Gi",
+            "  accessModes: [\"ReadWriteOnce\"]",
+            "  persistentVolumeReclaimPolicy: Retain",
+            "  storageClassName: invdash-lake",
+            "  claimRef:",
+            f"    namespace: {NAMESPACE}",
+            "    name: invdash-lake",
+            "  hostPath:",
+            f"    path: {LAKE_MOUNT}",
+            "    type: DirectoryOrCreate",
+            "",
+        ]
+    )
+
+
+def catalog_text() -> str:
+    rows = []
+    for spec in COLLECTORS:
+        if spec.aws_schedule:
+            when = f"{spec.aws_schedule} -> {k8s_schedule(spec)} {TIMEZONE}"
+        else:
+            when = "no CronJob"
+        chain = ", ".join(follow_ups(spec.name, {"batches": 1})) or "-"
+        keys = ", ".join(api_key_env(name) for name in spec.api_keys) or "-"
+        rows.append(f"{spec.name}\t{spec.job_id}\t{when}\tfollow={chain}\tkeys={keys}")
+    rows.append(f"sync\tSYNC\t{SYNC_SCHEDULE} {TIMEZONE}\tfollow=-\tkeys=-")
+    rows.append(f"prefixes\t{len(seed.PREFIXES)}")
+    rows.append(f"image-ref\t{INVDASH_REF}")
+    return "\n".join(rows) + "\n"
+
+
+def run_local_collect(name: str, lake_dir: Path, env: dict) -> tuple[int, dict | None]:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "services/data-jobs/scripts/local_collect.py",
+            "run",
+            name,
+            "--lake-dir",
+            str(lake_dir),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    if proc.returncode != 0:
+        return proc.returncode or 1, None
+    try:
+        payload = parse_collect_result(proc.stdout)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1, None
+    result = payload.get("result")
+    return 0, result if isinstance(result, dict) else {"result": result}
+
+
+def run_chain(name: str, lake_dir: Path) -> int:
+    if name not in BY_NAME:
+        print(f"unknown collector {name}; try: invdash_collectors.py list", file=sys.stderr)
+        return 2
+    if name == "q2-company-ir-extract":
+        blocked = q2_blocked()
+        if blocked:
+            print(blocked, file=sys.stderr)
+            return 2
+    missing = missing_inputs(name)
+    if missing:
+        print(missing_inputs_message(name, missing), file=sys.stderr)
+        return 1
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    env = prepare_collect_env()
+    code, result = run_local_collect(name, lake_dir, env)
+    if code != 0:
+        return code
+    first_failure = 0
+    for follow in follow_ups(name, result):
+        follow_missing = missing_inputs(follow)
+        if follow_missing:
+            print(missing_inputs_message(follow, follow_missing), file=sys.stderr)
+            if first_failure == 0:
+                first_failure = 1
+            continue
+        follow_code, _follow_result = run_local_collect(follow, lake_dir, env)
+        if follow_code != 0 and first_failure == 0:
+            first_failure = follow_code
+    return first_failure
+
+
+def install_write_profile() -> None:
+    missing = sync_blockers()
+    if missing:
+        raise SystemExit(sync_block_message(missing))
+    home = Path(os.environ.get("HOME") or "/home/invdash")
+    aws_dir = home / ".aws"
+    aws_dir.mkdir(parents=True, exist_ok=True)
+    rendered = render_write_profile(
+        trust_anchor=os.environ["INVDASH_RA_TRUST_ANCHOR_ARN"],
+        profile_arn=os.environ["INVDASH_RA_PROFILE_ARN"],
+        role_arn=os.environ["INVDASH_WRITE_ROLE_ARN"],
+    )
+    path = aws_dir / "config"
+    path.write_text(rendered)
+    path.chmod(0o600)
+    os.environ["AWS_PROFILE"] = WRITE_PROFILE
+    os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
+    os.environ.setdefault("AWS_DEFAULT_REGION", REGION)
+    os.environ.pop("SCHEDULER_ROLE_ARN", None)
+
+
+def run_sync(dry_run: bool) -> int:
+    try:
+        install_write_profile()
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
+    if not lake.is_dir():
+        print(f"lake dir does not exist or is not a directory: {lake}", file=sys.stderr)
+        return 1
+    proc = subprocess.run(sync_argv(lake, dry_run), cwd=REPO_ROOT, check=False)
+    return proc.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(
+            "usage: invdash_collectors.py list|render|job|run|sync|seed|ls",
+            file=sys.stderr,
+        )
+        return 2
+    command = argv[0]
+    if command == "list":
+        sys.stdout.write(catalog_text())
+        return 0
+    if command == "render":
+        dest = Path(argv[1]) if len(argv) > 1 else Path("deploy/overlays/local/collectors")
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "workloads.yaml").write_text(render_workloads())
+        (dest / "configmap.yaml").write_text(render_configmap())
+        (dest / "pvc.yaml").write_text(render_pvc())
+        (dest / "pv.yaml").write_text(render_pv())
+        return 0
+    if command == "job":
+        if len(argv) != 2:
+            print("usage: invdash_collectors.py job <name>", file=sys.stderr)
+            return 2
+        sys.stdout.write(render_job(argv[1]))
+        return 0
+    if command == "run":
+        if len(argv) != 2:
+            print("usage: invdash_collectors.py run <name>", file=sys.stderr)
+            return 2
+        lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
+        return run_chain(argv[1], lake)
+    if command == "sync":
+        dry = "--dry-run" in argv[1:]
+        return run_sync(dry)
+    if command == "seed":
+        return seed.main()
+    if command == "ls":
+        lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
+        sys.stdout.write(lake_summary(lake))
+        return 0
+    print(f"unknown command {command}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

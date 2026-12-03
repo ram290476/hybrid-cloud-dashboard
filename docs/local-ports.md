@@ -6,7 +6,7 @@ This page is documentation only. It does not change how the stack is started. Th
 
 ## Host port reservation
 
-- **8080** on the Mac is reserved for this project's Tilt facade forward (`k8s_resource("facade", port_forwards = "8080:8080")` in the [`Tiltfile`](../Tiltfile)). Do not bind another app to host 8080 while that Tilt session is running.
+- **8080** on the Mac is reserved for this project's Tilt facade forward (`k8s_resource("facade", port_forwards = "8080:8080")` in the [`Tiltfile`](../Tiltfile)). Do not bind another app to host 8080 while that Tilt session is running. The investor-dashboard collector CronJobs do not listen on a port. See [`docs/invdash-collectors.md`](invdash-collectors.md).
 - **8081** on the Mac is reserved for the separate **job-search-local** dashboard. That project's kind cluster `jobs` maps host 8081 to NodePort 30080. The mapping was already in place on 18 Nov 2026.
 
 Do not run `make demo` (process mode) at the same time as the kind + Tilt session: both use host 8080. Process-mode Go also listens on 8081 and would collide with job-search-local.
