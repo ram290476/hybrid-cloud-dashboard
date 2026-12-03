@@ -2,6 +2,25 @@
 
 Shared market UI is copied from `ram290476/investor-dashboard` `main`. The next sync starts after the latest entry.
 
+## 2026-12-03 — `e1b2995`
+
+Reviewed `1e6d5c045006c89bd66f2c21624ded9df597ef6c..e1b2995ba3e2ee4cad3671261c710ea4a87d1e77` (one commit). The previous sync stopped at `1e6d5c0` (#77).
+
+**Upstream:** `e1b2995ba3e2ee4cad3671261c710ea4a87d1e77` — "Record the Dec 1 AWS cost cuts in Terraform (refs #337) (#338)".
+
+**Ported:** nothing. The commit does not touch shared UI, design assets, themes, or utilities.
+
+**Skipped:**
+
+- `docs/architecture-infrastructure.md` and `infra/terraform/README.md` rewrite the investor-dashboard account's FedRAMP notes, cost table, and module list for the December 2026 cuts: Security Hub stays on without the NIST SP 800-53 Rev 5 standard, Inspector scans ECR only, GuardDuty paid features and the S3 malware plan are off, the lake and the us-west-2 bucket default to SSE-S3 (`AES256`), and cross-region replication is removed. This repo has neither file. `docs/operations.md` does not exist here either.
+- `infra/terraform/main.tf`, `infra/terraform/variables.tf`, and `infra/terraform/modules/{audit_logging,data_lake,kms,security_services}/main.tf` record those cuts in that account's Terraform (Config recorder `DAILY`, lake and replica encryption `AES256`, replication and the us-west-2 replica key forgotten with `destroy = false`, GuardDuty features `DISABLED`, malware plan and NIST subscription removed, Inspector `resource_types = ["ECR"]`, canary default 60 minutes). `services/data-jobs/tests/test_security_cost_tf.py` asserts that HCL. This repo's AWS root (`infra/terraform/aws`) is the Python Lambda Function URL, an S3 serving bucket, a DynamoDB prefs table, a Cognito user pool, and the GitHub OIDC role `hcd-github-actions`. It has no CloudTrail trail, no GuardDuty detector, no data-lake bucket, no KMS replica, and no audit-logging or security-services module. The GCP, Azure, Cloudflare, and lab roots do not declare those resources either.
+- `services/data-jobs/src/app/lake.py` changes only the module docstring: the lake default is SSE-S3 (`AES256`) since the December 2026 cut, callers still pass no encryption arguments, and objects written before 2026-12-01 stay SSE-KMS under the data key. This repo has no `services/data-jobs` package and no `lake.py`. The three backends serve dashboard, status, chart, and prefs fixtures.
+- `docs/invdash-mirror.md` (#95) is this repo's read-only mirror, not a copy of those files. It still allows `kms:Decrypt` on the data key because objects written before 2026-12-01 stay SSE-KMS. The mirror only downloads; it does not set encryption. That sentence stays accurate, so the doc is unchanged. Open PR #97 (`cursor/invdash-local-collectors-74fe`) does not vendor `lake.py` or the investor-dashboard Terraform. It builds collectors from a pinned investor-dashboard tree, and `docs/invdash-collectors.md` on that branch already says the parquet upload uses `--sse AES256`. That branch is not edited here.
+
+**Hybrid behavior kept:** `frontend/hybrid.html`, local `config.json` dev auth (`authMode: dev`, `DEV_INJECT_TOKEN`), the facade, and `hcd-sync` are unchanged.
+
+Issue #98.
+
 ## 2026-11-18 — `1e6d5c0`
 
 Reviewed `28afeecd94e2a789010930da5b1d84a185d2f447..1e6d5c045006c89bd66f2c21624ded9df597ef6c` (one commit). The previous sync stopped at `28afeec` (#75).
