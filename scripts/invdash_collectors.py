@@ -23,7 +23,7 @@ if str(_SCRIPTS) not in sys.path:
 
 import invdash_lake_seed as seed  # noqa: E402
 
-INVDASH_REF = "50078e71a987bc5cec479332594e78a4f4ec4435"
+INVDASH_REF = "bc235075f00691979e77e5c077d8a0d4be153e8f"
 INVDASH_REPO = "https://github.com/ram290476/investor-dashboard"
 IMAGE = "localhost:5001/hcd-data-jobs:dev"
 LAKE_MOUNT = "/var/lib/invdash/lake"

@@ -26,7 +26,7 @@ sync CronJob (profile invdash-hybrido-parquet-write)
 
 The image is `localhost:5001/hcd-data-jobs`. Tilt builds it. `make images` builds the same Dockerfile as `hcd-data-jobs:ci` for the images CI job. The build downloads investor-dashboard at `INVDASH_REF`.
 
-The default pin is `50078e71a987bc5cec479332594e78a4f4ec4435`, investor-dashboard main after pull request 339 merged. The same value is the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
+The default pin is `bc235075f00691979e77e5c077d8a0d4be153e8f`, investor-dashboard main after pull request 340. That commit only adds `python-dateutil>=2.9,<3` to the job requirements so pip does not backtrack. Collector names and entrypoints are unchanged. The same value is the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
 
 ## Schedule
 

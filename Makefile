@@ -91,7 +91,7 @@ sync-status:
 # Build the images CI checks. No registry push and no deploy.
 # INVDASH_REF pins the investor-dashboard tree inside hcd-data-jobs.
 # The default is investor-dashboard main after pull request 339 merged.
-INVDASH_REF ?= 50078e71a987bc5cec479332594e78a4f4ec4435
+INVDASH_REF ?= bc235075f00691979e77e5c077d8a0d4be153e8f
 TIMEOUT ?= 3600
 images:
 	docker build -f facade/Dockerfile -t hcd-facade:ci .
