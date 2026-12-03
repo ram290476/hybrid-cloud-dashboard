@@ -16,6 +16,11 @@ data:
   AWS_EC2_METADATA_DISABLED: "true"
   # Stays false until the AWS job:Q2C?partial rule is disabled.
   INVDASH_Q2_EXTRACT_ENABLED: "false"
+  # Stays false until local runs emit Job Finished. This cluster does not disable AWS schedules.
+  INVDASH_CUTOVER_GATE: "false"
+  # PelFi mirror directory. --lake-dir must be a different path. Matches make invdash-mirror.
+  HYBRIDO_MIRROR_DIR: /Users/ram/invdash-mirror
+  INVDASH_MIRROR_DIR: /Users/ram/invdash-mirror
   # Empty means the collector scans prefs. Set every watchlist symbol here, comma-separated.
   WATCHLIST_TICKERS: ""
   POWERTOOLS_TRACE_DISABLED: "true"

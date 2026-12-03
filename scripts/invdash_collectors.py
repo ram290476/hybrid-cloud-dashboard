@@ -6,8 +6,7 @@ side: America/New_York CronJobs, one-level follow-up runs, the upward sync
 preflight, and the Kubernetes manifests. It does not contain credentials,
 account ids, or bucket names.
 
-Image pin (investor-dashboard PR #339 head, branch cursor/hybrido-local-parquet-0600).
-After that pull request merges, point INVDASH_REF at the merge commit on main.
+Image pin is investor-dashboard main after pull request 339 merged.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ if str(_SCRIPTS) not in sys.path:
 
 import invdash_lake_seed as seed  # noqa: E402
 
-INVDASH_REF = "d90b905857eaf120f2a539acbd311688753ebc74"
+INVDASH_REF = "50078e71a987bc5cec479332594e78a4f4ec4435"
 INVDASH_REPO = "https://github.com/ram290476/investor-dashboard"
 IMAGE = "localhost:5001/hcd-data-jobs:dev"
 LAKE_MOUNT = "/var/lib/invdash/lake"
@@ -293,7 +292,7 @@ def render_write_profile(
     return f"[profile {WRITE_PROFILE}]\nregion = {REGION}\ncredential_process = {command}\n"
 
 
-def sync_argv(lake_dir: Path, dry_run: bool) -> list[str]:
+def sync_argv(lake_dir: Path, dry_run: bool, include_serving_json: bool = False) -> list[str]:
     argv = [
         sys.executable,
         "services/data-jobs/scripts/sync_parquet_to_lake.py",
@@ -302,8 +301,12 @@ def sync_argv(lake_dir: Path, dry_run: bool) -> list[str]:
     ]
     if dry_run:
         argv.append("--dry-run")
+    if include_serving_json:
+        argv.append("--include-serving-json")
     if "--delete" in argv or any(arg.startswith("--delete") for arg in argv):
         raise RuntimeError("refusing to build a sync command that deletes objects")
+    if "serving/dashboard.json" in argv:
+        raise RuntimeError("refusing to upload serving/dashboard.json")
     return argv
 
 
@@ -314,8 +317,16 @@ def prepare_collect_env(env: dict | None = None) -> dict:
     prepared.pop("SCHEDULER_ROLE_ARN", None)
     if not (prepared.get("WATCHLIST_TICKERS") or "").strip():
         prepared.pop("WATCHLIST_TICKERS", None)
-    bucket = (prepared.get("LAKE_BUCKET") or "").strip() or (prepared.get("INVDASH_BUCKET") or "").strip()
-    prepared["LAKE_BUCKET"] = bucket or "local"
+    # Leave LAKE_BUCKET unset when no real name was supplied. local_collect then
+    # sets its own non-empty placeholder. Sync rejects that placeholder.
+    if not (prepared.get("LAKE_BUCKET") or "").strip():
+        incoming = (prepared.get("INVDASH_BUCKET") or "").strip()
+        if incoming:
+            prepared["LAKE_BUCKET"] = incoming
+        else:
+            prepared.pop("LAKE_BUCKET", None)
+    if not (prepared.get("HYBRIDO_MIRROR_DIR") or "").strip():
+        prepared["HYBRIDO_MIRROR_DIR"] = str(seed.mirror_dir(prepared))
     prepared["AWS_EC2_METADATA_DISABLED"] = "true"
     prepared.setdefault("AWS_DEFAULT_REGION", REGION)
     prepared["PYTHONUNBUFFERED"] = "1"
@@ -362,6 +373,7 @@ def _env_from_yaml(mode: str) -> str:
         refs.append(("secretRef", "invdash-collector-keys", True))
     elif mode == "sync":
         refs.append(("secretRef", "invdash-ra-config", True))
+        refs.append(("secretRef", "invdash-bucket-name", True))
     elif mode == "seed":
         refs.append(("secretRef", "invdash-bucket-name", True))
     lines = ["envFrom:"]
@@ -509,7 +521,7 @@ def _init_yaml() -> str:
             "- name: lake-perms",
             f"  image: {IMAGE}",
             "  imagePullPolicy: IfNotPresent",
-            "  command: [\"sh\", \"-c\", \"mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake\"]",
+            "  command: [\"sh\", \"-c\", \"mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake\"]",
             "  volumeMounts:",
             "  - name: lake",
             f"    mountPath: {LAKE_MOUNT}",
@@ -560,6 +572,7 @@ def render_cronjob(spec: Collector) -> str:
             "spec:",
             f"  timeZone: {TIMEZONE}",
             f"  schedule: {json.dumps(schedule)}",
+            "  suspend: true",
             "  concurrencyPolicy: Forbid",
             "  successfulJobsHistoryLimit: 1",
             "  failedJobsHistoryLimit: 2",
@@ -587,6 +600,7 @@ def render_sync_cronjob() -> str:
             "spec:",
             f"  timeZone: {TIMEZONE}",
             f"  schedule: {json.dumps(SYNC_SCHEDULE)}",
+            "  suspend: true",
             "  concurrencyPolicy: Forbid",
             "  successfulJobsHistoryLimit: 1",
             "  failedJobsHistoryLimit: 2",
@@ -607,6 +621,7 @@ def render_workloads() -> str:
             f"# investor-dashboard pin {INVDASH_REF}",
             "# CronJob timeZone is America/New_York. Kubernetes has no year field and no '?'.",
             "# Sync is hourly at minute 40 on weekdays. The investor-dashboard contract does not set that cadence.",
+            "# suspend is true until the Job Finished cutover gate. This file does not disable AWS schedules.",
             "# trend-metrics and q2-company-ir-extract have no CronJob.",
         ]
     )
@@ -616,7 +631,7 @@ def render_workloads() -> str:
 
 
 def manual_job_name(kind: str) -> str:
-    if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "seed", "ls"}:
+    if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "sync-serving-json", "seed", "ls"}:
         raise SystemExit(f"unknown job {kind}")
     return f"invdash-manual-{kind}"
 
@@ -633,6 +648,8 @@ def render_job(kind: str) -> str:
         mode, args, deadline, label = "sync", ["sync"], 7200, "sync"
     elif kind == "sync-dry-run":
         mode, args, deadline, label = "sync", ["sync", "--dry-run"], 7200, "sync-dry-run"
+    elif kind == "sync-serving-json":
+        mode, args, deadline, label = "sync", ["sync", "--include-serving-json"], 7200, "sync-serving-json"
     elif kind == "seed":
         mode, args, deadline, label = "seed", ["seed"], 21600, "seed"
     elif kind == "ls":
@@ -680,6 +697,11 @@ def render_configmap() -> str:
             '  AWS_EC2_METADATA_DISABLED: "true"',
             "  # Stays false until the AWS job:Q2C?partial rule is disabled.",
             '  INVDASH_Q2_EXTRACT_ENABLED: "false"',
+            "  # Stays false until local runs emit Job Finished. This cluster does not disable AWS schedules.",
+            '  INVDASH_CUTOVER_GATE: "false"',
+            "  # PelFi mirror directory. --lake-dir must be a different path. Matches make invdash-mirror.",
+            f"  HYBRIDO_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
+            f"  INVDASH_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
             "  # Empty means the collector scans prefs. Set every watchlist symbol here, comma-separated.",
             '  WATCHLIST_TICKERS: ""',
             '  POWERTOOLS_TRACE_DISABLED: "true"',
@@ -796,7 +818,14 @@ def run_chain(name: str, lake_dir: Path) -> int:
     if missing:
         print(missing_inputs_message(name, missing), file=sys.stderr)
         return 1
+    if seed.lake_overlaps_mirror(lake_dir):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
     lake_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lake_dir, 0o700)
+    except OSError:
+        pass
     env = prepare_collect_env()
     code, result = run_local_collect(name, lake_dir, env)
     if code != 0:
@@ -836,17 +865,65 @@ def install_write_profile() -> None:
     os.environ.pop("SCHEDULER_ROLE_ARN", None)
 
 
-def run_sync(dry_run: bool) -> int:
+def cutover_open(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    return (env.get("INVDASH_CUTOVER_GATE") or "").strip().lower() == "true"
+
+
+def cutover_block_message() -> str:
+    return (
+        "invdash sync upload is off. Local runs do not emit Job Finished events, "
+        "so the hard cutover gate is not met. The CronJobs stay suspended. "
+        "This cluster does not disable AWS schedules. A dry-run does not upload. "
+        "See docs/invdash-collectors.md."
+    )
+
+
+def sync_bucket_block(env: dict | None = None) -> str | None:
+    """Refuse the collector placeholder. Do not print the bucket value."""
+    env = os.environ if env is None else env
+    name = (env.get("LAKE_BUCKET") or env.get("INVDASH_BUCKET") or "").strip()
+    if not name or name == "invdash-lake" or "/" in name or any(ch.isspace() for ch in name):
+        return (
+            "Set LAKE_BUCKET to the lake bucket name before syncing. "
+            "The collector placeholder is not a sync destination."
+        )
+    return None
+
+
+def publish_sync_env() -> None:
+    if not os.environ.get("LAKE_BUCKET", "").strip() and os.environ.get("INVDASH_BUCKET", "").strip():
+        os.environ["LAKE_BUCKET"] = os.environ["INVDASH_BUCKET"].strip()
+    if not os.environ.get("HYBRIDO_MIRROR_DIR", "").strip():
+        os.environ["HYBRIDO_MIRROR_DIR"] = str(seed.mirror_dir())
+
+
+def run_sync(dry_run: bool, include_serving_json: bool = False) -> int:
+    publish_sync_env()
+    if not dry_run and not cutover_open():
+        print(cutover_block_message(), file=sys.stderr)
+        return 1
+    lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
+    if seed.lake_overlaps_mirror(lake):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
+    blocked = sync_bucket_block()
+    if blocked:
+        print(blocked, file=sys.stderr)
+        return 1
     try:
         install_write_profile()
     except SystemExit as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
     if not lake.is_dir():
         print(f"lake dir does not exist or is not a directory: {lake}", file=sys.stderr)
         return 1
-    proc = subprocess.run(sync_argv(lake, dry_run), cwd=REPO_ROOT, check=False)
+    proc = subprocess.run(
+        sync_argv(lake, dry_run, include_serving_json=include_serving_json),
+        cwd=REPO_ROOT,
+        check=False,
+    )
     return proc.returncode
 
 
@@ -884,7 +961,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_chain(argv[1], lake)
     if command == "sync":
         dry = "--dry-run" in argv[1:]
-        return run_sync(dry)
+        include_json = "--include-serving-json" in argv[1:]
+        return run_sync(dry, include_serving_json=include_json)
     if command == "seed":
         return seed.main()
     if command == "ls":
