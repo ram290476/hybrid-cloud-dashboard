@@ -45,10 +45,15 @@ local_resource(
 
 # Parquet collectors. The image downloads the pinned investor-dashboard tree
 # during the build. CronJobs do not bind a port; 8080 stays the facade forward.
+# INVDASH_REF is a build arg so a new pin changes the Tilt image tag. Override it
+# with the INVDASH_REF environment variable. Keep the default in step with the
+# Makefile and deploy/collectors/Dockerfile.
+INVDASH_REF = os.getenv("INVDASH_REF", "bc235075f00691979e77e5c077d8a0d4be153e8f")
 docker_build(
     "localhost:5001/hcd-data-jobs",
     ".",
     dockerfile = "deploy/collectors/Dockerfile",
+    build_args = {"INVDASH_REF": INVDASH_REF},
     only = [
         "deploy/collectors/Dockerfile",
         "scripts/invdash_collectors.py",

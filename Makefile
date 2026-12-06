@@ -90,7 +90,7 @@ sync-status:
 # required_version >= 1.6.0. CI installs Terraform 1.9.8. Validate only.
 # Build the images CI checks. No registry push and no deploy.
 # INVDASH_REF pins the investor-dashboard tree inside hcd-data-jobs.
-# The default is investor-dashboard main after pull request 339 merged.
+# The default is investor-dashboard main after pull request 340 merged.
 INVDASH_REF ?= bc235075f00691979e77e5c077d8a0d4be153e8f
 TIMEOUT ?= 3600
 images:
@@ -98,20 +98,25 @@ images:
 	docker build -f backends/go-gcp/Dockerfile -t hcd-go-gcp:ci .
 	docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t hcd-data-jobs:ci .
 
-# Load the :dev tag into kind and apply the local overlay. Tilt uses its own
-# tag; make collect reads whichever tag the CronJob is running.
+# The data-jobs image tag follows INVDASH_REF (dev-<first 12 chars>), so a new
+# pin gives a new tag. deploy always runs docker build; with a warm layer cache
+# that is quick, and it also picks up edits to the copied scripts. It loads the
+# tag into kind, then rewrites the data-jobs image in the rendered overlay to
+# that tag before applying, so `make deploy INVDASH_REF=<sha>` works without
+# regenerating the manifests. Tilt uses its own tag; make collect reads
+# whichever tag the CronJob is running.
+DATA_JOBS_IMAGE ?= localhost:5001/hcd-data-jobs
+DATA_JOBS_TAG ?= dev-$(shell printf '%s' '$(INVDASH_REF)' | tr -c 'A-Za-z0-9._-' '-' | cut -c1-12)
 deploy:
 	@set -eu; \
-	img=localhost:5001/hcd-data-jobs:dev; \
-	if ! docker image inspect "$$img" >/dev/null 2>&1; then \
-	  if docker image inspect hcd-data-jobs:ci >/dev/null 2>&1; then \
-	    docker tag hcd-data-jobs:ci "$$img"; \
-	  else \
-	    docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t "$$img" .; \
-	  fi; \
-	fi; \
+	img="$(DATA_JOBS_IMAGE):$(DATA_JOBS_TAG)"; \
+	raw="$$(mktemp)"; pinned="$$(mktemp)"; \
+	trap 'rm -f "$$raw" "$$pinned"' EXIT; \
+	docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t "$$img" .; \
 	kind load docker-image "$$img" --name hcd; \
-	kubectl --context kind-hcd apply -k deploy/overlays/local
+	kubectl --context kind-hcd kustomize deploy/overlays/local > "$$raw"; \
+	sed "s|$(DATA_JOBS_IMAGE):[A-Za-z0-9._-]*|$$img|g" "$$raw" > "$$pinned"; \
+	kubectl --context kind-hcd apply -f "$$pinned"
 
 terraform-validate:
 	@set -e; for dir in infra/terraform/gcp infra/terraform/aws infra/terraform/azure infra/terraform/cloudflare infra/terraform/aws/modules/lambda-url infra/terraform/labs/eks infra/terraform/labs/aks infra/terraform/labs/gke; do \
