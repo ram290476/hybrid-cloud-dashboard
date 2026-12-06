@@ -272,7 +272,7 @@ def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
     assert (COLLECTORS_DIR / "pvc.yaml").read_text() == collectors.render_pvc()
     assert (COLLECTORS_DIR / "pv.yaml").read_text() == collectors.render_pv()
     docs = [doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc]
-    assert len(docs) == 15
+    assert len(docs) == 17
     names = {doc["metadata"]["name"] for doc in docs}
     assert "invdash-q2-company-ir-extract" not in names
     assert "invdash-trend-metrics" not in names
@@ -457,7 +457,8 @@ def test_cutover_gate_blocks_upload_and_rejects_the_placeholder(monkeypatch, tmp
     monkeypatch.delenv("INVDASH_CUTOVER_GATE", raising=False)
     assert collectors.cutover_open() is False
     assert "Job Finished" in collectors.cutover_block_message()
-    assert "disable AWS schedules" in collectors.cutover_block_message()
+    assert "does not disable" in collectors.cutover_block_message()
+    assert "AWS schedules" in collectors.cutover_block_message()
     assert collectors.sync_bucket_block({"LAKE_BUCKET": "invdash-lake"})
     assert collectors.sync_bucket_block({})
     assert collectors.sync_bucket_block({"INVDASH_BUCKET": "named-in-env"}) is None
@@ -691,3 +692,295 @@ def test_committed_collector_manifests_match_the_renderer(tmp_path):
     assert rendered.returncode == 0, rendered.stderr
     for name in ("workloads.yaml", "configmap.yaml", "pvc.yaml", "pv.yaml"):
         assert (tmp_path / name).read_text() == (COLLECTORS_DIR / name).read_text(), name
+
+
+# ---- local Job Finished chaining: dashboard-build marker and ticker-added ----
+
+import json  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+import types  # noqa: E402
+
+
+def _debounce(lake):
+    return json.loads((lake / collectors.DASHBOARD_DEBOUNCE_KEY).read_text())
+
+
+def test_only_the_aws_trigger_jobs_mark_the_dashboard_pending(tmp_path):
+    for name in sorted(collectors.DASHBOARD_TRIGGERS):
+        assert name in collectors.BY_NAME
+        assert collectors.mark_dashboard_pending(name, {}, tmp_path) is True
+    # macro-daily has no AWS dashboard trigger. TREND covers it through its own run.
+    assert "macro-daily" not in collectors.DASHBOARD_TRIGGERS
+    fresh = tmp_path / "fresh"
+    assert collectors.mark_dashboard_pending("macro-daily", {}, fresh) is False
+    assert collectors.mark_dashboard_pending("q2-company-ir-extract", {}, fresh) is False
+    assert collectors.mark_dashboard_pending("backfill", {"tickers_completed": 0}, fresh) is False
+    assert collectors.mark_dashboard_pending("backfill", {"batches": 3}, fresh) is False
+    assert not (fresh / collectors.DASHBOARD_DEBOUNCE_KEY).exists()
+    assert collectors.mark_dashboard_pending("backfill", {"result": {"tickers_completed": "2"}}, fresh) is True
+    assert _debounce(fresh)["last_trigger"] == "backfill"
+
+
+def test_pending_marker_keeps_the_handler_state_and_the_first_pending_since(tmp_path):
+    path = tmp_path / collectors.DASHBOARD_DEBOUNCE_KEY
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"pending": False, "pending_since": None, "last_built_at": "2026-12-01T10:00:00+00:00"}))
+    first = datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc)
+    later = datetime(2026, 12, 2, 11, 0, tzinfo=timezone.utc)
+    assert collectors.mark_dashboard_pending("daily-prices", {}, tmp_path, now=first)
+    assert collectors.mark_dashboard_pending("trend-metrics", {}, tmp_path, now=later)
+    state = _debounce(tmp_path)
+    assert state["pending"] is True
+    assert state["pending_since"] == "2026-12-02T09:00:00+00:00"
+    assert state["last_built_at"] == "2026-12-01T10:00:00+00:00"
+    assert state["last_trigger"] == "trend-metrics"
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    assert not list(path.parent.glob("*.tmp"))
+
+
+def test_marker_failure_does_not_fail_the_collector(tmp_path, capsys):
+    blocker = tmp_path / "serving"
+    blocker.write_text("a file where the directory should be")
+    assert collectors.mark_dashboard_pending("daily-prices", {}, tmp_path) is False
+    assert "could not mark dashboard-build pending" in capsys.readouterr().err
+
+
+def _fake_collect(calls, outcomes=None, results=None):
+    outcomes = outcomes or {}
+    results = results or {}
+
+    def fake(name, lake_dir, env, event=None):
+        calls.append((name, event))
+        return outcomes.get(name, 0), (None if outcomes.get(name, 0) else results.get(name, {"status": "ok"}))
+
+    return fake
+
+
+@pytest.fixture
+def chain_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("API_KEY_ALPACA_KEY_ID", "x")
+    monkeypatch.setenv("API_KEY_ALPACA_SECRET_KEY", "x")
+    for var in ("API_KEY_BLS", "API_KEY_BEA", "API_KEY_CENSUS", "API_KEY_FRED"):
+        monkeypatch.setenv(var, "x")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    return tmp_path / "lake"
+
+
+def test_a_finished_collector_and_its_follow_ups_mark_the_dashboard_pending(monkeypatch, chain_env):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    assert collectors.run_chain("daily-prices", chain_env) == 0
+    assert [name for name, _event in calls] == ["daily-prices", "release-day", "trend-metrics"]
+    assert _debounce(chain_env)["pending"] is True
+    assert _debounce(chain_env)["last_trigger"] == "trend-metrics"
+
+
+def test_a_failed_collector_does_not_mark_the_dashboard(monkeypatch, chain_env):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls, outcomes={"daily-prices": 3}))
+    assert collectors.run_chain("daily-prices", chain_env) == 3
+    assert [name for name, _event in calls] == ["daily-prices"]
+    assert not (chain_env / collectors.DASHBOARD_DEBOUNCE_KEY).exists()
+
+
+def test_a_failed_follow_up_still_marks_for_the_ones_that_finished(monkeypatch, chain_env):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls, outcomes={"release-day": 4}))
+    assert collectors.run_chain("daily-prices", chain_env) == 4
+    assert [name for name, _event in calls] == ["daily-prices", "release-day", "trend-metrics"]
+    assert _debounce(chain_env)["last_trigger"] == "trend-metrics"
+
+
+def test_macro_daily_alone_does_not_mark_but_its_trend_follow_up_does(monkeypatch, chain_env):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    assert collectors.run_chain("macro-daily", chain_env) == 0
+    assert _debounce(chain_env)["last_trigger"] == "trend-metrics"
+
+
+def test_run_local_collect_passes_the_event_to_local_collect(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        return types.SimpleNamespace(returncode=0, stdout='{"collector":"backfill","result":{"batches":0}}\n', stderr="")
+
+    monkeypatch.setattr(collectors.subprocess, "run", fake_run)
+    code, result = collectors.run_local_collect("backfill", tmp_path, {}, event=collectors.ticker_added_event("NEW"))
+    assert code == 0 and result == {"batches": 0}
+    argv = seen["argv"]
+    assert argv[argv.index("--event") + 1] == json.dumps(collectors.ticker_added_event("NEW"), separators=(",", ":"))
+    collectors.run_local_collect("backfill", tmp_path, {})
+    assert "--event" not in seen["argv"]
+
+
+def test_ticker_added_event_matches_what_prefs_api_publishes():
+    event = collectors.ticker_added_event("NVDA")
+    assert event["detail-type"] == "TickerAdded"
+    assert event["detail"] == {"ticker": "NVDA"}
+    assert collectors.TICKER_ADDED_JOBS == (
+        "q1-fundamentals",
+        "short-interest",
+        "backfill",
+        "sec-filings",
+        "fund-filings",
+    )
+    for name in collectors.TICKER_ADDED_JOBS:
+        assert name in collectors.BY_NAME
+
+
+def test_parse_watchlist_trims_uppercases_and_dedupes():
+    assert collectors.parse_watchlist(" aapl, MSFT ,,aapl\nnvda ") == ["AAPL", "MSFT", "NVDA"]
+    assert collectors.parse_watchlist("") == []
+    assert collectors.parse_watchlist(None) == []
+
+
+@pytest.fixture
+def ticker_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("SEC_USER_AGENT", "example example@example.com")
+    monkeypatch.setenv("API_KEY_FINRA_CLIENT_ID", "x")
+    monkeypatch.setenv("API_KEY_FINRA_CLIENT_SECRET", "x")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    return tmp_path / "lake"
+
+
+def test_ticker_added_first_run_records_a_baseline_and_starts_nothing(monkeypatch, ticker_env):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB")
+    assert collectors.run_ticker_added(ticker_env) == 0
+    assert calls == []
+    assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["AAA", "BBB"]}
+    assert collectors.run_ticker_added(ticker_env) == 0
+    assert calls == []
+
+
+def test_ticker_added_runs_the_five_collectors_once_for_a_new_symbol(monkeypatch, ticker_env):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA")
+    collectors.run_ticker_added(ticker_env)
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,ccc")
+    assert collectors.run_ticker_added(ticker_env) == 0
+    assert [name for name, _event in calls] == list(collectors.TICKER_ADDED_JOBS)
+    assert {json.dumps(event, sort_keys=True) for _name, event in calls} == {
+        json.dumps(collectors.ticker_added_event("CCC"), sort_keys=True)
+    }
+    assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["AAA", "CCC"]}
+    # The dashboard is marked pending by the collectors that trigger it.
+    assert _debounce(ticker_env)["pending"] is True
+    calls.clear()
+    assert collectors.run_ticker_added(ticker_env) == 0
+    assert calls == []
+
+
+def test_ticker_added_retries_a_symbol_whose_collector_failed(monkeypatch, ticker_env):
+    calls = []
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA")
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    collectors.run_ticker_added(ticker_env)
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB,CCC")
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls, outcomes={"sec-filings": 2}))
+    assert collectors.run_ticker_added(ticker_env) == 1
+    # Every collector still ran for every new symbol, and neither symbol is recorded.
+    assert len(calls) == 2 * len(collectors.TICKER_ADDED_JOBS)
+    assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["AAA"]}
+    calls.clear()
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    assert collectors.run_ticker_added(ticker_env) == 0
+    assert {event["detail"]["ticker"] for _name, event in calls} == {"BBB", "CCC"}
+    assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["AAA", "BBB", "CCC"]}
+
+
+def test_ticker_added_reports_missing_provider_inputs_and_retries(monkeypatch, ticker_env, capsys):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA")
+    collectors.run_ticker_added(ticker_env)
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB")
+    monkeypatch.delenv("SEC_USER_AGENT")
+    assert collectors.run_ticker_added(ticker_env) == 1
+    assert "SEC_USER_AGENT" in capsys.readouterr().err
+    assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["AAA"]}
+
+
+def test_ticker_added_drops_removed_symbols_and_ignores_an_empty_watchlist(monkeypatch, ticker_env, capsys):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB")
+    collectors.run_ticker_added(ticker_env)
+    monkeypatch.setenv("WATCHLIST_TICKERS", "BBB,CCC")
+    collectors.run_ticker_added(ticker_env)
+    assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["BBB", "CCC"]}
+    calls.clear()
+    monkeypatch.setenv("WATCHLIST_TICKERS", "  ")
+    assert collectors.run_ticker_added(ticker_env) == 0
+    assert calls == []
+    assert "WATCHLIST_TICKERS is empty" in capsys.readouterr().err
+
+
+def test_dashboard_build_runs_the_schedule_event_against_the_lake(monkeypatch, tmp_path, capsys):
+    seen = {}
+    fake_collect = types.ModuleType("local_collect")
+    fake_collect.prepare_env = lambda lake: seen.setdefault("lake", lake)
+    fake_collect.install_import_path = lambda: seen.setdefault("paths", True)
+    fake_collect._Context = lambda name: ("context", name)
+    fake_build = types.ModuleType("dashboard_build")
+
+    def handler(event, context):
+        seen["event"], seen["context"] = event, context
+        return {"status": "published"}
+
+    fake_build.handler = handler
+    monkeypatch.setitem(sys.modules, "local_collect", fake_collect)
+    monkeypatch.setitem(sys.modules, "dashboard_build", fake_build)
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    lake = tmp_path / "lake"
+    assert collectors.run_dashboard_build(lake) == 0
+    assert seen["event"] == {"source": "schedule"}
+    assert seen["context"] == ("context", "dashboard-build")
+    assert seen["lake"] == lake and seen["paths"] is True
+    assert json.loads(capsys.readouterr().out)["result"] == {"status": "published"}
+
+    def boom(event, context):
+        raise RuntimeError("lake unreadable")
+
+    fake_build.handler = boom
+    assert collectors.run_dashboard_build(lake) == 1
+    assert "dashboard-build failed: RuntimeError" in capsys.readouterr().err
+
+
+def test_local_cronjobs_are_suspended_plain_jobs_with_no_aws_publishing():
+    docs = {doc["metadata"]["name"]: doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc}
+    build = docs["invdash-dashboard-build"]
+    assert build["spec"]["schedule"] == "45 7,9,11,13,15,17,19,21 * * 1-5"
+    assert build["spec"]["timeZone"] == "America/New_York"
+    ticker = docs["invdash-ticker-added"]
+    assert ticker["spec"]["schedule"] == "*/10 * * * *"
+    for doc, args in ((build, ["dashboard-build"]), (ticker, ["ticker-added"])):
+        assert doc["kind"] == "CronJob"
+        assert doc["spec"]["suspend"] is True
+        assert doc["spec"]["concurrencyPolicy"] == "Forbid"
+        container = doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+        assert container["args"] == args
+        text = yaml.dump(doc)
+        assert "invdash-ra-cert" not in text
+        assert "invdash-mirror-ro" not in text
+        assert "SCHEDULER_ROLE_ARN" not in text
+        assert "events.amazonaws" not in text
+    config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
+    assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"
+
+
+def test_manual_jobs_exist_for_the_local_stand_ins_and_make_targets_wait_on_them():
+    for kind in collectors.LOCAL_JOBS:
+        job = yaml.safe_load(collectors.render_job(kind))
+        assert job["metadata"]["name"] == f"invdash-manual-{kind}"
+        assert job["spec"]["template"]["spec"]["containers"][0]["args"] == [kind]
+    makefile = (ROOT / "Makefile").read_text()
+    assert "collect-dashboard-build:\n\t@$(MAKE) collect NAME=dashboard-build" in makefile
+    assert "collect-ticker-added:\n\t@$(MAKE) collect NAME=ticker-added" in makefile
+    planned = subprocess.run(["make", "-n", "collect-dashboard-build"], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert planned.returncode == 0 and "invdash-collect-job.sh" in planned.stdout
+    assert "dashboard-build" in collectors.catalog_text()
+    assert "ticker-added" in collectors.catalog_text()

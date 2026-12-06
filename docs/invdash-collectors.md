@@ -16,6 +16,14 @@ CronJob (America/New_York)
     -> PVC invdash-lake mounted at /var/lib/invdash/lake
         -> kind node hostPath /var/lib/invdash/lake
 
+Collector Job finishes
+    -> pending marker in the lake: serving/dashboard-build/_debounce.json
+dashboard-build CronJob (weekday batch)
+    -> python /opt/hcd/invdash_collectors.py dashboard-build, publishes only when pending
+ticker-added CronJob (every 10 minutes)
+    -> compares WATCHLIST_TICKERS with the symbols already handled, runs the five
+       ticker-added collectors once per new symbol
+
 seed Job (one shot, read-only profile invdash-mirror-ro)
     -> download the 23 prefixes into the same directory
 
@@ -51,6 +59,8 @@ Times are America/New_York. Kubernetes CronJob `timeZone` is `America/New_York`.
 | fund-filings | FUND | `0 7 * * 1-5` | |
 | trend-metrics | TREND | none | chained, as the rows above describe |
 | sync | | `40 * * * 1-5` | |
+| dashboard-build | DASHBOARD | `45 7,9,11,13,15,17,19,21 * * 1-5` | publishes when a finished collector left it pending |
+| ticker-added | TICKER | `*/10 * * * *` | q1-fundamentals, short-interest, backfill, sec-filings, fund-filings, once per new symbol |
 
 The sync cadence is not in the investor-dashboard contract. This repo runs it hourly at minute 40 on weekdays, after the :15 and :25 jobs in that hour, plus the manual targets below.
 
@@ -58,19 +68,21 @@ Follow-ups run once, in that order, in the same Job. A follow-up does not schedu
 
 `trend-metrics` and `q2-company-ir-extract` have no CronJob. Q2C stays on AWS. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while the AWS `job:Q2C?partial` rule still starts extract on Lambda. Both sides would write `curated/company_metrics/` otherwise.
 
-Every CronJob is created with `suspend: true`. Local runs do not emit EventBridge `Job Finished`, so the hard cutover gate is not met. While AWS schedules are still on, a local cron would upsert the same yearly partitions. Leave the CronJobs suspended. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
+Every CronJob is created with `suspend: true`. While AWS schedules are still on, a local cron would upsert the same yearly partitions. Leave the CronJobs suspended. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
+
+Local runs still do not publish EventBridge `Job Finished` events. The two things those events did on AWS, starting `dashboard-build` and the ticker-added runs, have a kube-native local equivalent. See [Local Job Finished equivalent](#local-job-finished-equivalent). It does not publish anything to AWS and does not open the cutover gate.
 
 Cutover order, from the investor-dashboard runbook:
 
 1. `make collect-seed` into `/var/lib/invdash/lake`. That path is not PelFi's mirror.
-2. Stop here until local runs emit Job Finished events, or an equivalent trigger exists. They do not, today.
+2. The local Job Finished equivalent exists (see below). `INVDASH_CUTOVER_GATE` still stays `false` until the cutover itself is approved.
 3. Disable the AWS Scheduler schedules in a later investor-dashboard deploy. That step is not wired here.
 4. `make collect-sync` and, at that point, `make collect-sync-serving-json`.
 5. Remove `suspend: true` from the CronJobs.
 
 `INVDASH_CUTOVER_GATE` stays `false`. A real sync exits 1 before it calls `aws` while that value is false. A dry-run is still allowed. Setting the flag does not disable AWS schedules.
 
-Ticker-added runs of q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings stay on AWS. This cluster does not watch the prefs table. Set `WATCHLIST_TICKERS` so a scheduled run covers the watchlist.
+Ticker-added runs of q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings are started on this cluster by the `ticker-added` CronJob, which watches `WATCHLIST_TICKERS` and not the prefs table. Set `WATCHLIST_TICKERS` so a scheduled run covers the watchlist.
 
 Leave `SCHEDULER_ROLE_ARN` unset. The entrypoint removes it if it is present. release-day creates one-off `at()` schedules only when that variable is set.
 
@@ -122,6 +134,36 @@ Every `kubectl` call in these targets passes `--context kind-hcd`. The host's cu
 
 `make collect-ls` prints a parquet count per allowlisted prefix. A zero count before the first successful collect is expected.
 
+## Local Job Finished equivalent
+
+On AWS, EventBridge starts `dashboard-build` after a list of jobs finish and starts five collectors when a ticker is added. Local runs have no event bus. These two local jobs do the same work with plain Kubernetes objects and files in the lake. Nothing is sent to AWS, and the CronJobs stay suspended with the rest.
+
+### dashboard-build
+
+AWS rules send `Job Finished` events to `dashboard-build` for D4, TREND, Q1, SHORT, OPTIONS, RECONCILE, H1, H2, H3, D5, M1, SEC, FUND, and BACKFILL when it completed a ticker. The handler does not build for each event. Inside its two-hour window an event only marks the dashboard pending in `serving/dashboard-build/_debounce.json`, and the weekday schedule publishes when that marker is set.
+
+Locally:
+
+1. When a collector run finishes successfully, in `make collect` follow-ups or the CronJobs (`run_chain` in `scripts/invdash_collectors.py`), and it is one of those jobs, the run writes the same marker: `pending: true`, the first `pending_since`, and `last_trigger`. A backfill counts only when `tickers_completed` is greater than zero. macro-daily has no AWS trigger of its own, and its trend-metrics follow-up does mark. A failed run marks nothing, and a failure to write the marker never fails the collector.
+2. The `invdash-dashboard-build` CronJob runs `invdash_collectors.py dashboard-build` on the AWS weekday schedule (`45 7,9,11,13,15,17,19,21 * * 1-5`, America/New_York). It calls `dashboard_build.handler` with `{"source": "schedule"}` against `/var/lib/invdash/lake`, so it builds only when the marker is set, then clears the marker.
+3. Output goes to `serving/dashboard.json`, `serving/chart_data/`, and `serving/dashboard-build/` in the local lake. The Parquet sync does not upload them, and `serving/dashboard.json` stays blocked unless `make collect-sync-serving-json` is run with the gate open.
+
+Run it by hand with `make collect-dashboard-build`. The build reads the watchlist the same way the collectors do, so set `WATCHLIST_TICKERS` first.
+
+### ticker-added
+
+AWS publishes one `TickerAdded` event per new watchlist symbol, and q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings start on it. This cluster has no prefs table to watch, so the watchlist is the ConfigMap value `WATCHLIST_TICKERS`.
+
+The `invdash-ticker-added` CronJob runs `invdash_collectors.py ticker-added` every 10 minutes:
+
+- It compares `WATCHLIST_TICKERS` with the symbols recorded in `_hybrido/watchlist-seen.json` in the lake.
+- The first run records the current list as the baseline and starts nothing, so turning this on does not re-collect the whole watchlist. Scheduled collectors cover those symbols.
+- For each new symbol it runs the five collectors with the event `{"detail-type": "TickerAdded", "detail": {"ticker": "<SYMBOL>"}}`, the shape `prefs_api` publishes. Finished collectors mark `dashboard-build` pending like any other run.
+- A symbol is recorded only after all five finished, so a failure (including a missing `API_KEY_*` or `SEC_USER_AGENT`) is retried on the next run. Collectors upsert, so a retry is safe.
+- An empty `WATCHLIST_TICKERS` starts nothing and says so.
+
+Run it by hand with `make collect-ticker-added`. Patch the list with `make collect-secrets`, which updates the ConfigMap.
+
 ## Configuration
 
 Non-secret values are ConfigMap `invdash-collector-config`:
@@ -136,7 +178,7 @@ Non-secret values are ConfigMap `invdash-collector-config`:
 | `AWS_DEFAULT_REGION` | `us-west-1` |
 | `AWS_EC2_METADATA_DISABLED` | `true` |
 | `INVDASH_Q2_EXTRACT_ENABLED` | `false` |
-| `INVDASH_CUTOVER_GATE` | `false` until local runs emit Job Finished |
+| `INVDASH_CUTOVER_GATE` | `false` until the cutover is approved. The local Job Finished equivalent does not change it |
 | `HYBRIDO_MIRROR_DIR` | `/Users/ram/invdash-mirror` |
 | `WATCHLIST_TICKERS` | empty until you set every watchlist symbol, comma-separated |
 | `LAKE_DIR` | `/var/lib/invdash/lake` |
@@ -251,7 +293,7 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | --- | --- |
 | `missing API_KEY_...` or `SEC_USER_AGENT` | Run `make collect-secrets` after the env file or Keychain items exist. The message lists env names, not values. |
 | `Roles Anywhere is not configured` | Expected until Secret `invdash-ra-cert` and Secret `invdash-ra-config` exist. No upload was attempted. |
-| `invdash sync upload is off` | The cutover gate is closed. Local runs do not emit Job Finished. Leave the CronJobs suspended. |
+| `invdash sync upload is off` | The cutover gate is closed. AWS schedules are still on. Leave the CronJobs suspended. |
 | `Set LAKE_BUCKET to the lake bucket name` | `INVDASH_BUCKET` is missing, or it is still the collector placeholder. Put the real name in Secret `invdash-bucket-name`. |
 | `lake dir overlaps the PelFi mirror` | `LAKE_DIR` is the mirror directory or nested with it. Keep the lake at `/var/lib/invdash/lake`. |
 | `the read-only download is not configured` | The seed needs Secret `invdash-mirror-ro` and Secret `invdash-bucket-name`. Use the same Keychain items as `make invdash-mirror`. |
@@ -265,8 +307,8 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | `make collect` talks to the wrong cluster | The targets pass `--context kind-hcd`. If kubectl still misses the CronJob, the cluster is not the kind cluster named `hcd`. Run `tilt up` or `make deploy` against that cluster. |
 | Image pull `ErrImageNeverPull` or `ImagePullBackOff` for `localhost:5001/hcd-data-jobs:dev-<ref>` | The manual Job is using a tag the cluster does not have. After Tilt, run `make collect` again so it copies the `tilt-<hash>` tag from `cronjob/invdash-sync`. After a manifest apply, run `make deploy`, which builds and `kind load`s the `dev-<ref>` tag into cluster `hcd`. |
 
-AWS schedules stay enabled until a later investor-dashboard change sets `disable_hybrido_collector_schedules`. Do not apply Terraform from this repo for that flag. A local collect does not emit EventBridge `Job Finished`, so `dashboard-build` on AWS still depends on the AWS collectors until that gap is handled.
+AWS schedules stay enabled until a later investor-dashboard change sets `disable_hybrido_collector_schedules`. Do not apply Terraform from this repo for that flag. A local collect does not emit EventBridge `Job Finished`, so `dashboard-build` on AWS still depends on the AWS collectors. The local `dashboard-build` stand-in (see Local Job Finished equivalent) builds only into the local lake.
 
 ## What stays on AWS
 
-`q2-company-ir-collect`, `q2-company-ir-serve`, `deep-dive-collect`, `fund-profile`, `dashboard-build`, and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. This cluster does not run them and does not upload `serving/dashboard.json` or `curated/release_calendar`.
+`q2-company-ir-collect`, `q2-company-ir-serve`, `deep-dive-collect`, `fund-profile`, `dashboard-build`, and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. The local `dashboard-build` writes `serving/dashboard.json` only into the local lake. This cluster does not upload it, `curated/release_calendar`, or anything else outside the Parquet sync.

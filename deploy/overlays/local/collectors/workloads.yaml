@@ -2,8 +2,10 @@
 # investor-dashboard pin bc235075f00691979e77e5c077d8a0d4be153e8f
 # CronJob timeZone is America/New_York. Kubernetes has no year field and no '?'.
 # Sync is hourly at minute 40 on weekdays. The investor-dashboard contract does not set that cadence.
-# suspend is true until the Job Finished cutover gate. This file does not disable AWS schedules.
+# suspend is true until the cutover gate is opened. This file does not disable AWS schedules.
 # trend-metrics and q2-company-ir-extract have no CronJob.
+# dashboard-build and ticker-added are the local stand-ins for the EventBridge rules that
+# start them on AWS. See docs/invdash-collectors.md.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -1486,6 +1488,204 @@ spec:
             args:
             - "run"
             - "fund-filings"
+            volumeMounts:
+            - name: lake
+              mountPath: /var/lib/invdash/lake
+            - name: home
+              mountPath: /home/invdash
+            - name: tmp
+              mountPath: /tmp
+            resources:
+              requests:
+                cpu: 100m
+                memory: 512Mi
+              limits:
+                cpu: "1"
+                memory: 2Gi
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65532
+              runAsGroup: 65532
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+          volumes:
+          - name: lake
+            persistentVolumeClaim:
+              claimName: invdash-lake
+          - name: home
+            emptyDir: {}
+          - name: tmp
+            emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: invdash-dashboard-build
+  labels:
+    app: invdash-collector
+    invdash.collector/name: dashboard-build
+    invdash.collector/job-id: DASHBOARD
+spec:
+  timeZone: America/New_York
+  schedule: "45 7,9,11,13,15,17,19,21 * * 1-5"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: invdash-collector
+            invdash.collector/mode: collect
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: lake-perms
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
+            imagePullPolicy: IfNotPresent
+            command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
+            volumeMounts:
+            - name: lake
+              mountPath: /var/lib/invdash/lake
+            securityContext:
+              runAsUser: 0
+              allowPrivilegeEscalation: false
+          securityContext:
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: task
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
+            imagePullPolicy: IfNotPresent
+            envFrom:
+            - configMapRef:
+                name: invdash-collector-config
+            - secretRef:
+                name: invdash-collector-keys
+                optional: true
+            env:
+            - name: HOME
+              value: /home/invdash
+            - name: LAKE_DIR
+              value: /var/lib/invdash/lake
+            - name: AWS_EC2_METADATA_DISABLED
+              value: "true"
+            - name: AWS_DEFAULT_REGION
+              value: us-west-1
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            args:
+            - "dashboard-build"
+            volumeMounts:
+            - name: lake
+              mountPath: /var/lib/invdash/lake
+            - name: home
+              mountPath: /home/invdash
+            - name: tmp
+              mountPath: /tmp
+            resources:
+              requests:
+                cpu: 100m
+                memory: 512Mi
+              limits:
+                cpu: "1"
+                memory: 2Gi
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 65532
+              runAsGroup: 65532
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+          volumes:
+          - name: lake
+            persistentVolumeClaim:
+              claimName: invdash-lake
+          - name: home
+            emptyDir: {}
+          - name: tmp
+            emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: invdash-ticker-added
+  labels:
+    app: invdash-collector
+    invdash.collector/name: ticker-added
+    invdash.collector/job-id: TICKER
+spec:
+  timeZone: America/New_York
+  schedule: "*/10 * * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  startingDeadlineSeconds: 600
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      ttlSecondsAfterFinished: 86400
+      activeDeadlineSeconds: 21600
+      template:
+        metadata:
+          labels:
+            app: invdash-collector
+            invdash.collector/mode: collect
+        spec:
+          restartPolicy: Never
+          initContainers:
+          - name: lake-perms
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
+            imagePullPolicy: IfNotPresent
+            command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
+            volumeMounts:
+            - name: lake
+              mountPath: /var/lib/invdash/lake
+            securityContext:
+              runAsUser: 0
+              allowPrivilegeEscalation: false
+          securityContext:
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: task
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
+            imagePullPolicy: IfNotPresent
+            envFrom:
+            - configMapRef:
+                name: invdash-collector-config
+            - secretRef:
+                name: invdash-collector-keys
+                optional: true
+            env:
+            - name: HOME
+              value: /home/invdash
+            - name: LAKE_DIR
+              value: /var/lib/invdash/lake
+            - name: AWS_EC2_METADATA_DISABLED
+              value: "true"
+            - name: AWS_DEFAULT_REGION
+              value: us-west-1
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            args:
+            - "ticker-added"
             volumeMounts:
             - name: lake
               mountPath: /var/lib/invdash/lake
