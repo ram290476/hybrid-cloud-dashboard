@@ -21,7 +21,8 @@ data:
   # PelFi mirror directory. --lake-dir must be a different path. Matches make invdash-mirror.
   HYBRIDO_MIRROR_DIR: /Users/ram/invdash-mirror
   INVDASH_MIRROR_DIR: /Users/ram/invdash-mirror
-  # Empty means the collector scans prefs. Set every watchlist symbol here, comma-separated.
+  # Local source of the watchlist. Set every symbol here, comma-separated, with make collect-secrets.
+  # Empty fails the jobs that read the watchlist. This cluster has no prefs access.
   WATCHLIST_TICKERS: ""
   POWERTOOLS_TRACE_DISABLED: "true"
   POWERTOOLS_SERVICE_NAME: invdash

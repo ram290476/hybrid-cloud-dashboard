@@ -82,7 +82,7 @@ Cutover order, from the investor-dashboard runbook:
 
 `INVDASH_CUTOVER_GATE` stays `false`. A real sync exits 1 before it calls `aws` while that value is false. A dry-run is still allowed. Setting the flag does not disable AWS schedules.
 
-Ticker-added runs of q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings are started on this cluster by the `ticker-added` CronJob, which watches `WATCHLIST_TICKERS` and not the prefs table. Set `WATCHLIST_TICKERS` so a scheduled run covers the watchlist.
+Ticker-added runs of q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings are started on this cluster by the `ticker-added` CronJob, which watches `WATCHLIST_TICKERS` and not the prefs table. Set `WATCHLIST_TICKERS` (see [Watchlist source](#watchlist-source)) so a scheduled run covers the watchlist.
 
 Leave `SCHEDULER_ROLE_ARN` unset. The entrypoint removes it if it is present. release-day creates one-off `at()` schedules only when that variable is set.
 
@@ -148,7 +148,7 @@ Locally:
 2. The `invdash-dashboard-build` CronJob runs `invdash_collectors.py dashboard-build` on the AWS weekday schedule (`45 7,9,11,13,15,17,19,21 * * 1-5`, America/New_York). It calls `dashboard_build.handler` with `{"source": "schedule"}` against `/var/lib/invdash/lake`, so it builds only when the marker is set, then clears the marker.
 3. Output goes to `serving/dashboard.json`, `serving/chart_data/`, and `serving/dashboard-build/` in the local lake. The Parquet sync does not upload them, and `serving/dashboard.json` stays blocked unless `make collect-sync-serving-json` is run with the gate open.
 
-Run it by hand with `make collect-dashboard-build`. The build reads the watchlist the same way the collectors do, so set `WATCHLIST_TICKERS` first.
+Run it by hand with `make collect-dashboard-build`. The build reads the watchlist the same way the collectors do. Set `WATCHLIST_TICKERS` first, or it exits 1 with the watchlist message.
 
 ### ticker-added
 
@@ -160,7 +160,7 @@ The `invdash-ticker-added` CronJob runs `invdash_collectors.py ticker-added` eve
 - The first run records the current list as the baseline and starts nothing, so turning this on does not re-collect the whole watchlist. Scheduled collectors cover those symbols.
 - For each new symbol it runs the five collectors with the event `{"detail-type": "TickerAdded", "detail": {"ticker": "<SYMBOL>"}}`, the shape `prefs_api` publishes. Finished collectors mark `dashboard-build` pending like any other run.
 - A symbol is recorded only after all five finished, so a failure (including a missing `API_KEY_*` or `SEC_USER_AGENT`) is retried on the next run. Collectors upsert, so a retry is safe.
-- An empty `WATCHLIST_TICKERS` starts nothing and says so.
+- An empty `WATCHLIST_TICKERS` with no prefs access exits 1 with the watchlist message. With prefs access there is no local list to compare, so it starts nothing and says so.
 
 Run it by hand with `make collect-ticker-added`. Patch the list with `make collect-secrets`, which updates the ConfigMap.
 
@@ -183,7 +183,33 @@ Non-secret values are ConfigMap `invdash-collector-config`:
 | `WATCHLIST_TICKERS` | empty until you set every watchlist symbol, comma-separated |
 | `LAKE_DIR` | `/var/lib/invdash/lake` |
 
-An empty `WATCHLIST_TICKERS` is removed before the collector runs, and the handler then uses the prefs table. On this cluster the prefs table is the local emulator, so set the watchlist in the ConfigMap for a real collect.
+### Watchlist source
+
+On AWS the collectors read the watchlist from the DynamoDB prefs table. A pod on this cluster has no AWS credentials and no prefs table, so the watchlist comes from `WATCHLIST_TICKERS` instead. With `LOCAL_COLLECT=1` (which `local_collect.py` sets), a non-empty value is the whole user-ticker input. The base tickers and index proxies are still added, the same as on Lambda.
+
+Set it once, then rerun:
+
+```bash
+# in ~/.config/invdash-collectors.env (or the environment)
+WATCHLIST_TICKERS=AAA,BBB,CCC     # comma-separated symbols, no secrets
+
+kubectl --context kind-hcd apply -k deploy/overlays/local   # the ConfigMap must exist (or tilt up)
+make collect-secrets                                          # patches ConfigMap invdash-collector-config
+```
+
+`make collect-secrets` prints `configmap invdash-collector-config key: WATCHLIST_TICKERS` and never the symbols. It warns on stderr, and still creates the Secrets, when `WATCHLIST_TICKERS` is not set.
+
+Jobs that read the watchlist are `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `options-daily`, `price-reconcile`, `release-day`, `sec-filings`, `short-interest`, `fund-filings`, `trend-metrics`, `dashboard-build`, and `ticker-added`. `macro-daily`, `q1-fundamentals`, `gov-contracts`, `backfill`, and `q2-company-ir-extract` do not.
+
+An empty `WATCHLIST_TICKERS` with no prefs access is an error for those jobs, not a silent fallback. Each one exits 1 before it starts any collector and prints:
+
+```
+invdash collect daily-prices needs a watchlist. WATCHLIST_TICKERS is empty and this run has no prefs access (no AWS credentials), ...
+```
+
+- CronJobs and the follow-ups they chain run the check in `scripts/invdash_collectors.py`. A follow-up such as the `trend-metrics` that follows `macro-daily` is checked too.
+- `make collect NAME=<job>` reads `WATCHLIST_TICKERS` from the ConfigMap and runs the same check on your Mac before it creates the Job, so a bad run never reaches the cluster. It ignores your Mac's own AWS credentials, because the Job pod has none.
+- Prefs access means AWS credentials are present in the process (`AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, a web identity token file, or container credentials). With them, an empty value is dropped before the collector runs and the handler scans the prefs table, as it does on Lambda. The manifests in this repo set none of those, so on this cluster the watchlist is always required.
 
 Provider keys use `API_KEY_<NAME>` with hyphens turned into underscores: `API_KEY_ALPACA_KEY_ID`, `API_KEY_ALPACA_SECRET_KEY`, `API_KEY_FINNHUB`, `API_KEY_ALPHA_VANTAGE`, `API_KEY_MASSIVE`, `API_KEY_API_DATA_GOV`, `API_KEY_SAM_GOV`, `API_KEY_FRED`, `API_KEY_FINRA_CLIENT_ID`, `API_KEY_FINRA_CLIENT_SECRET`, `API_KEY_BLS`, `API_KEY_BEA`, `API_KEY_CENSUS`. `SEC_USER_AGENT` is required for `sec-filings`, `fund-filings`, and `q2-company-ir-extract`. Use a contact string the SEC accepts, for example a product name and an email address.
 
@@ -292,6 +318,7 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | What you see | What to do |
 | --- | --- |
 | `missing API_KEY_...` or `SEC_USER_AGENT` | Run `make collect-secrets` after the env file or Keychain items exist. The message lists env names, not values. |
+| `invdash collect <name> needs a watchlist` | `WATCHLIST_TICKERS` is empty and this cluster has no prefs access. Set it in `~/.config/invdash-collectors.env` and run `make collect-secrets`. See [Watchlist source](#watchlist-source). |
 | `Roles Anywhere is not configured` | Expected until Secret `invdash-ra-cert` and Secret `invdash-ra-config` exist. No upload was attempted. |
 | `invdash sync upload is off` | The cutover gate is closed. AWS schedules are still on. Leave the CronJobs suspended. |
 | `Set LAKE_BUCKET to the lake bucket name` | `INVDASH_BUCKET` is missing, or it is still the collector placeholder. Put the real name in Secret `invdash-bucket-name`. |

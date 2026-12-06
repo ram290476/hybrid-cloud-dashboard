@@ -170,6 +170,37 @@ TICKER_ADDED_JOBS = ("q1-fundamentals", "short-interest", "backfill", "sec-filin
 WATCHLIST_SEEN_KEY = "_hybrido/watchlist-seen.json"
 LOCAL_JOBS = ("dashboard-build", "ticker-added")
 
+# Jobs whose handlers read the watchlist (universe.collection_universe or
+# watchlist_universe over user_ticker_union). macro-daily, q1-fundamentals,
+# gov-contracts, backfill and q2-company-ir-extract do not. With LOCAL_COLLECT=1
+# a non-empty WATCHLIST_TICKERS is the whole user-ticker input. When it is
+# empty the handler scans the DynamoDB prefs table, which needs AWS credentials.
+WATCHLIST_JOBS = frozenset(
+    {
+        "daily-prices",
+        "hourly-prices",
+        "news-sentiment",
+        "regulatory-feeds",
+        "options-daily",
+        "price-reconcile",
+        "release-day",
+        "sec-filings",
+        "short-interest",
+        "fund-filings",
+        "trend-metrics",
+        "dashboard-build",
+        "ticker-added",
+    }
+)
+# Environment that gives boto3 a way to sign a DynamoDB request. The collector
+# Job and CronJob manifests set none of these, so a pod has no prefs access.
+AWS_CREDENTIAL_ENV = (
+    "AWS_PROFILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+)
+
 
 def api_key_env(name: str) -> str:
     cleaned = "".join(ch if ch.isalnum() else "_" for ch in name).upper()
@@ -372,6 +403,39 @@ def prepare_collect_env(env: dict | None = None) -> dict:
     prepared["PYTHONUNBUFFERED"] = "1"
     prepared["PYTHONDONTWRITEBYTECODE"] = "1"
     return prepared
+
+
+def prefs_access(env: dict | None = None) -> bool:
+    """True when this process could scan the prefs table: AWS credentials are present."""
+    env = os.environ if env is None else env
+    if (env.get("AWS_ACCESS_KEY_ID") or "").strip() and (env.get("AWS_SECRET_ACCESS_KEY") or "").strip():
+        return True
+    return any((env.get(name) or "").strip() for name in AWS_CREDENTIAL_ENV)
+
+
+def watchlist_block_message(name: str) -> str:
+    return (
+        f"invdash collect {name} needs a watchlist. WATCHLIST_TICKERS is empty and this run has no "
+        "prefs access (no AWS credentials), so the handler would scan the DynamoDB prefs table and fail. "
+        "Set WATCHLIST_TICKERS to comma-separated symbols in ~/.config/invdash-collectors.env, "
+        "run make collect-secrets, then rerun. See docs/invdash-collectors.md."
+    )
+
+
+def watchlist_block(name: str, env: dict | None = None, assume_no_prefs: bool = False) -> str | None:
+    """Message when a watchlist job would run with no watchlist and no prefs access, else None.
+
+    assume_no_prefs is for a check made outside the pod (the Mac preflight in
+    make collect), where the Mac's own AWS environment says nothing about the Job.
+    """
+    if name not in WATCHLIST_JOBS:
+        return None
+    env = os.environ if env is None else env
+    if parse_watchlist(env.get("WATCHLIST_TICKERS")):
+        return None
+    if not assume_no_prefs and prefs_access(env):
+        return None
+    return watchlist_block_message(name)
 
 
 def parse_collect_result(stdout: str) -> dict:
@@ -807,7 +871,8 @@ def render_configmap() -> str:
             "  # PelFi mirror directory. --lake-dir must be a different path. Matches make invdash-mirror.",
             f"  HYBRIDO_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
             f"  INVDASH_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
-            "  # Empty means the collector scans prefs. Set every watchlist symbol here, comma-separated.",
+            "  # Local source of the watchlist. Set every symbol here, comma-separated, with make collect-secrets.",
+            "  # Empty fails the jobs that read the watchlist. This cluster has no prefs access.",
             '  WATCHLIST_TICKERS: ""',
             '  POWERTOOLS_TRACE_DISABLED: "true"',
             "  POWERTOOLS_SERVICE_NAME: invdash",
@@ -930,6 +995,10 @@ def run_chain(name: str, lake_dir: Path) -> int:
     if missing:
         print(missing_inputs_message(name, missing), file=sys.stderr)
         return 1
+    blocked = watchlist_block(name)
+    if blocked:
+        print(blocked, file=sys.stderr)
+        return 1
     if seed.lake_overlaps_mirror(lake_dir):
         print(seed.mirror_overlap_message(), file=sys.stderr)
         return 1
@@ -945,6 +1014,12 @@ def run_chain(name: str, lake_dir: Path) -> int:
     mark_dashboard_pending(name, result, lake_dir)
     first_failure = 0
     for follow in follow_ups(name, result):
+        follow_blocked = watchlist_block(follow)
+        if follow_blocked:
+            print(follow_blocked, file=sys.stderr)
+            if first_failure == 0:
+                first_failure = 1
+            continue
         follow_missing = missing_inputs(follow)
         if follow_missing:
             print(missing_inputs_message(follow, follow_missing), file=sys.stderr)
@@ -1028,6 +1103,10 @@ def run_dashboard_build(lake_dir: Path) -> int:
     The handler builds only when the pending marker is set (or it has never
     built). It reads and writes the lake directory. Nothing is uploaded.
     """
+    blocked = watchlist_block("dashboard-build")
+    if blocked:
+        print(blocked, file=sys.stderr)
+        return 1
     if seed.lake_overlaps_mirror(lake_dir):
         print(seed.mirror_overlap_message(), file=sys.stderr)
         return 1
@@ -1079,13 +1158,14 @@ def run_ticker_added(lake_dir: Path) -> int:
     if seed.lake_overlaps_mirror(lake_dir):
         print(seed.mirror_overlap_message(), file=sys.stderr)
         return 1
+    blocked = watchlist_block("ticker-added")
+    if blocked:
+        print(blocked, file=sys.stderr)
+        return 1
     current = parse_watchlist(os.environ.get("WATCHLIST_TICKERS"))
     if not current:
-        print(
-            "WATCHLIST_TICKERS is empty, so there is no local watchlist to compare. "
-            "Set it with make collect-secrets. See docs/invdash-collectors.md.",
-            file=sys.stderr,
-        )
+        # Prefs access exists but there is no local list to compare against.
+        print("WATCHLIST_TICKERS is empty, so there is no local watchlist to compare.", file=sys.stderr)
         return 0
     lake_dir.mkdir(parents=True, exist_ok=True)
     path = lake_dir / WATCHLIST_SEEN_KEY
@@ -1211,7 +1291,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help"}:
         print(
-            "usage: invdash_collectors.py list|render|job|run|dashboard-build|ticker-added|sync|seed|ls",
+            "usage: invdash_collectors.py list|render|job|run|watchlist-check|dashboard-build|ticker-added|sync|seed|ls",
             file=sys.stderr,
         )
         return 2
@@ -1248,6 +1328,16 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
         return run_chain(argv[1], lake)
+    if command == "watchlist-check":
+        # Preflight for make collect. WATCHLIST_TICKERS comes from the ConfigMap.
+        if len(argv) != 2:
+            print("usage: invdash_collectors.py watchlist-check <name>", file=sys.stderr)
+            return 2
+        blocked = watchlist_block(argv[1], assume_no_prefs=True)
+        if blocked:
+            print(blocked, file=sys.stderr)
+            return 1
+        return 0
     if command == "dashboard-build":
         return run_dashboard_build(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "ticker-added":

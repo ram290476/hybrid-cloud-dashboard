@@ -245,6 +245,10 @@ if has_value WATCHLIST_TICKERS; then
     patch="$(WATCHLIST_TICKERS="$(read_value WATCHLIST_TICKERS)" python3 -c 'import json,os; print(json.dumps({"data":{"WATCHLIST_TICKERS":os.environ["WATCHLIST_TICKERS"]}}))')"
     kubectl --context "$ctx" -n "$ns" patch configmap invdash-collector-config --type merge -p "$patch"
   fi
+else
+  # Not an error: the Secrets above are still useful. The jobs that read the
+  # watchlist refuse to run, with a clear message, until the ConfigMap has one.
+  echo "warning: WATCHLIST_TICKERS is not set. If ConfigMap invdash-collector-config has none either, the collectors that read the watchlist will refuse to run. Set WATCHLIST_TICKERS (comma-separated symbols) in ${env_file} and run make collect-secrets again." >&2
 fi
 
 if [ "$dry" = 1 ]; then
