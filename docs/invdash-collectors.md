@@ -86,15 +86,15 @@ An init container chowns the mount to uid 65532 and sets the directory mode to `
 
 ## Image and Tilt
 
-`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. Tilt gives that image its own tag (`localhost:5001/hcd-data-jobs:tilt-<hash>`). It does not push a `:dev` tag to the registry on port 5001. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
+`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. Tilt gives that image its own tag (`localhost:5001/hcd-data-jobs:tilt-<hash>`) and passes `INVDASH_REF` as a build arg, so a new pin gives a new Tilt tag. Set the `INVDASH_REF` environment variable to override the default. Tilt does not push a `dev-<ref>` tag to the registry on port 5001. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
 
-`make deploy` tags `localhost:5001/hcd-data-jobs:dev` (from `hcd-data-jobs:ci` when that image already exists, otherwise it builds it), loads that tag into the kind node with `kind load docker-image --name hcd`, and applies the overlay with `kubectl --context kind-hcd`.
+`make deploy` derives the image tag from `INVDASH_REF`: `localhost:5001/hcd-data-jobs:dev-<first 12 characters of INVDASH_REF>`. Changing the pin therefore gives a new tag, and pods that start afterwards run the new image. It always runs `docker build` with `--build-arg INVDASH_REF=...` (a warm layer cache makes that quick, and it picks up edits to the copied scripts). It never reuses an older `:dev` or `:ci` image. It loads the tag into the kind node with `kind load docker-image --name hcd`, rewrites the data-jobs image in the rendered overlay to that tag, and applies it with `kubectl --context kind-hcd`. `make deploy INVDASH_REF=<sha>` works without regenerating `deploy/overlays/local/collectors/workloads.yaml`. `make collect-render` writes the default tag into that file, and a test keeps it in step with the renderer.
 
 ```bash
 make collect-list
 make images          # CI tag hcd-data-jobs:ci, plus the facade and go-gcp images
 make collect-list-image
-make deploy          # kind-load :dev and apply the overlay
+make deploy          # build, kind-load dev-<ref>, and apply the overlay
 ```
 
 `make collect-list` prints this repo's schedule catalog. `make collect-list-image` runs `python services/data-jobs/scripts/local_collect.py list` inside the CI image, which is the investor-dashboard entrypoint.
@@ -116,7 +116,7 @@ Every `kubectl` call in these targets passes `--context kind-hcd`. The host's cu
 
 `make collect` with no `NAME` exits 1 and prints `usage: make collect NAME=daily-prices`. It does not run `make test`.
 
-`make collect NAME=daily-prices` reads the image from `cronjob/invdash-sync` and starts a Job whose command is `python3 services/data-jobs/scripts/local_collect.py run daily-prices --lake-dir /var/lib/invdash/lake`. After `tilt up` that image is the Tilt tag. After `make deploy` it is `localhost:5001/hcd-data-jobs:dev`. The same lookup is what `make collect-seed`, `make collect-sync-dry-run`, and the other `collect-*` job targets use. A missing `NAME` is the only case that stops before talking to the cluster.
+`make collect NAME=daily-prices` reads the image from `cronjob/invdash-sync` and starts a Job whose command is `python3 services/data-jobs/scripts/local_collect.py run daily-prices --lake-dir /var/lib/invdash/lake`. After `tilt up` that image is the Tilt tag. After `make deploy` it is `localhost:5001/hcd-data-jobs:dev-<ref>`. The same lookup is what `make collect-seed`, `make collect-sync-dry-run`, and the other `collect-*` job targets use. A missing `NAME` is the only case that stops before talking to the cluster.
 
 `make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run calls `local_collect.py` directly, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The suspended CronJob for the scheduled collectors still uses that wrapper. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
 
@@ -263,7 +263,7 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | `unknown collector` | `make collect-list` prints the names. |
 | Sync dry-run fails after the preflight | The profile rendered, and `aws` returned an error. The usual causes are a cert that does not match the trust anchor, a clock skew, or a role that cannot list the prefix. The collector logs do not include the ARN values. |
 | `make collect` talks to the wrong cluster | The targets pass `--context kind-hcd`. If kubectl still misses the CronJob, the cluster is not the kind cluster named `hcd`. Run `tilt up` or `make deploy` against that cluster. |
-| Image pull `ErrImageNeverPull` or `ImagePullBackOff` for `localhost:5001/hcd-data-jobs:dev` | The manual Job is using a tag the cluster does not have. After Tilt, run `make collect` again so it copies the `tilt-<hash>` tag from `cronjob/invdash-sync`. After a manifest apply, run `make deploy`, which `kind load`s the `:dev` tag into cluster `hcd`. |
+| Image pull `ErrImageNeverPull` or `ImagePullBackOff` for `localhost:5001/hcd-data-jobs:dev-<ref>` | The manual Job is using a tag the cluster does not have. After Tilt, run `make collect` again so it copies the `tilt-<hash>` tag from `cronjob/invdash-sync`. After a manifest apply, run `make deploy`, which builds and `kind load`s the `dev-<ref>` tag into cluster `hcd`. |
 
 AWS schedules stay enabled until a later investor-dashboard change sets `disable_hybrido_collector_schedules`. Do not apply Terraform from this repo for that flag. A local collect does not emit EventBridge `Job Finished`, so `dashboard-build` on AWS still depends on the AWS collectors until that gap is handled.
 

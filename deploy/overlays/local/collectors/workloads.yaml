@@ -33,7 +33,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -48,7 +48,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -147,7 +147,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -162,7 +162,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -247,7 +247,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -262,7 +262,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -347,7 +347,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -362,7 +362,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -447,7 +447,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -462,7 +462,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -547,7 +547,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -562,7 +562,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -647,7 +647,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -662,7 +662,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -747,7 +747,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -762,7 +762,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -847,7 +847,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -862,7 +862,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -947,7 +947,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -962,7 +962,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -1047,7 +1047,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -1062,7 +1062,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -1147,7 +1147,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -1162,7 +1162,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -1247,7 +1247,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -1262,7 +1262,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -1347,7 +1347,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -1362,7 +1362,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:
@@ -1447,7 +1447,7 @@ spec:
           restartPolicy: Never
           initContainers:
           - name: lake-perms
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             command: ["sh", "-c", "mkdir -p /var/lib/invdash/lake && chown 65532:65532 /var/lib/invdash/lake && chmod 0700 /var/lib/invdash/lake"]
             volumeMounts:
@@ -1462,7 +1462,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: task
-            image: localhost:5001/hcd-data-jobs:dev
+            image: localhost:5001/hcd-data-jobs:dev-bc235075f006
             imagePullPolicy: IfNotPresent
             envFrom:
             - configMapRef:

@@ -25,7 +25,7 @@ import invdash_lake_seed as seed  # noqa: E402
 
 INVDASH_REF = "bc235075f00691979e77e5c077d8a0d4be153e8f"
 INVDASH_REPO = "https://github.com/ram290476/investor-dashboard"
-IMAGE = "localhost:5001/hcd-data-jobs:dev"
+IMAGE = f"localhost:5001/hcd-data-jobs:dev-{INVDASH_REF[:12]}"
 LAKE_MOUNT = "/var/lib/invdash/lake"
 TIMEZONE = "America/New_York"
 WRITE_PROFILE = "invdash-hybrido-parquet-write"

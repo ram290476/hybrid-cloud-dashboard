@@ -343,7 +343,8 @@ def test_manual_job_uses_the_loaded_image():
     assert pod["containers"][0]["image"] == loaded
     assert pod["initContainers"][0]["image"] == loaded
     dev = yaml.safe_load(collectors.render_job("seed"))
-    assert dev["spec"]["template"]["spec"]["containers"][0]["image"] == "localhost:5001/hcd-data-jobs:dev"
+    assert dev["spec"]["template"]["spec"]["containers"][0]["image"] == collectors.IMAGE
+    assert collectors.IMAGE == f"localhost:5001/hcd-data-jobs:dev-{collectors.INVDASH_REF[:12]}"
 
 
 def test_kustomize_wires_the_pv_outside_the_namespace():
@@ -445,6 +446,8 @@ def test_image_pin_is_shared_and_the_dockerfile_does_not_listen():
     assert "aws_signing_helper" in dockerfile
     tilt = (ROOT / "Tiltfile").read_text()
     assert "localhost:5001/hcd-data-jobs" in tilt
+    assert ref in tilt
+    assert 'build_args = {"INVDASH_REF": INVDASH_REF}' in tilt
     assert 'port_forwards = "8080:8080"' in tilt
 
 
@@ -646,3 +649,45 @@ def test_no_live_account_material_in_the_collector_tree():
         assert "AKIA" not in text
         assert "arn:aws:" not in text
         assert "invdash-lake-" not in text or path.name == "kustomization.yaml"
+
+
+def _deploy_plan(*extra):
+    planned = subprocess.run(
+        ["make", "-n", "deploy", *extra],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert planned.returncode == 0, planned.stderr
+    return planned.stdout
+
+
+def test_deploy_image_tag_follows_invdash_ref():
+    ref = collectors.INVDASH_REF
+    plan = _deploy_plan()
+    assert f'img="localhost:5001/hcd-data-jobs:dev-{ref[:12]}"' in plan
+    assert f"--build-arg INVDASH_REF={ref}" in plan
+    assert 'kind load docker-image "$img" --name hcd' in plan
+    assert "kubectl --context kind-hcd apply -f" in plan
+    # A stale :dev or :ci tag is never reused. Every deploy builds.
+    assert "docker image inspect" not in plan
+    assert "docker tag" not in plan
+
+    other = "1234567890abcdef1234567890abcdef12345678"
+    changed = _deploy_plan(f"INVDASH_REF={other}")
+    assert 'img="localhost:5001/hcd-data-jobs:dev-1234567890ab"' in changed
+    assert f"--build-arg INVDASH_REF={other}" in changed
+    assert f"dev-{ref[:12]}" not in changed
+
+
+def test_committed_collector_manifests_match_the_renderer(tmp_path):
+    rendered = subprocess.run(
+        [sys.executable, str(SCRIPTS / "invdash_collectors.py"), "render", str(tmp_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert rendered.returncode == 0, rendered.stderr
+    for name in ("workloads.yaml", "configmap.yaml", "pvc.yaml", "pv.yaml"):
+        assert (tmp_path / name).read_text() == (COLLECTORS_DIR / name).read_text(), name
