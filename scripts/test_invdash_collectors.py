@@ -696,6 +696,19 @@ def test_committed_collector_manifests_match_the_renderer(tmp_path):
 
 # ---- local Job Finished chaining: dashboard-build marker and ticker-added ----
 
+
+@pytest.fixture(autouse=True)
+def _no_ambient_aws_or_watchlist(monkeypatch):
+    """The checks read the environment. A developer shell may carry AWS credentials."""
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        *collectors.AWS_CREDENTIAL_ENV,
+        "WATCHLIST_TICKERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
 import json  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 import types  # noqa: E402
@@ -763,6 +776,7 @@ def chain_env(monkeypatch, tmp_path):
     for var in ("API_KEY_BLS", "API_KEY_BEA", "API_KEY_CENSUS", "API_KEY_FRED"):
         monkeypatch.setenv(var, "x")
     monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB")
     return tmp_path / "lake"
 
 
@@ -904,7 +918,7 @@ def test_ticker_added_reports_missing_provider_inputs_and_retries(monkeypatch, t
     assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["AAA"]}
 
 
-def test_ticker_added_drops_removed_symbols_and_ignores_an_empty_watchlist(monkeypatch, ticker_env, capsys):
+def test_ticker_added_drops_removed_symbols(monkeypatch, ticker_env):
     calls = []
     monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
     monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB")
@@ -912,11 +926,6 @@ def test_ticker_added_drops_removed_symbols_and_ignores_an_empty_watchlist(monke
     monkeypatch.setenv("WATCHLIST_TICKERS", "BBB,CCC")
     collectors.run_ticker_added(ticker_env)
     assert json.loads((ticker_env / collectors.WATCHLIST_SEEN_KEY).read_text()) == {"tickers": ["BBB", "CCC"]}
-    calls.clear()
-    monkeypatch.setenv("WATCHLIST_TICKERS", "  ")
-    assert collectors.run_ticker_added(ticker_env) == 0
-    assert calls == []
-    assert "WATCHLIST_TICKERS is empty" in capsys.readouterr().err
 
 
 def test_dashboard_build_runs_the_schedule_event_against_the_lake(monkeypatch, tmp_path, capsys):
@@ -935,6 +944,7 @@ def test_dashboard_build_runs_the_schedule_event_against_the_lake(monkeypatch, t
     monkeypatch.setitem(sys.modules, "local_collect", fake_collect)
     monkeypatch.setitem(sys.modules, "dashboard_build", fake_build)
     monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA")
     lake = tmp_path / "lake"
     assert collectors.run_dashboard_build(lake) == 0
     assert seen["event"] == {"source": "schedule"}
@@ -984,3 +994,197 @@ def test_manual_jobs_exist_for_the_local_stand_ins_and_make_targets_wait_on_them
     assert planned.returncode == 0 and "invdash-collect-job.sh" in planned.stdout
     assert "dashboard-build" in collectors.catalog_text()
     assert "ticker-added" in collectors.catalog_text()
+
+
+# ---- local watchlist source: WATCHLIST_TICKERS, and a clear failure when it is empty ----
+
+
+def test_watchlist_jobs_are_the_handlers_that_read_the_universe():
+    assert collectors.WATCHLIST_JOBS == {
+        "daily-prices",
+        "hourly-prices",
+        "news-sentiment",
+        "regulatory-feeds",
+        "options-daily",
+        "price-reconcile",
+        "release-day",
+        "sec-filings",
+        "short-interest",
+        "fund-filings",
+        "trend-metrics",
+        "dashboard-build",
+        "ticker-added",
+    }
+    for name in collectors.WATCHLIST_JOBS - set(collectors.LOCAL_JOBS):
+        assert name in collectors.BY_NAME
+    # These never read user tickers, so an empty watchlist must not stop them.
+    for name in ("macro-daily", "q1-fundamentals", "gov-contracts", "backfill", "q2-company-ir-extract"):
+        assert name not in collectors.WATCHLIST_JOBS
+
+
+def test_empty_watchlist_without_prefs_access_is_blocked_with_a_clear_message():
+    for value in (None, "", "   ", ",,"):
+        env = {} if value is None else {"WATCHLIST_TICKERS": value}
+        message = collectors.watchlist_block("daily-prices", env)
+        assert message
+        assert "WATCHLIST_TICKERS" in message
+        assert "make collect-secrets" in message
+        assert "no prefs access" in message
+        assert "invdash collect daily-prices" in message
+    assert collectors.watchlist_block("daily-prices", {"WATCHLIST_TICKERS": "aaa, bbb"}) is None
+    assert collectors.watchlist_block("macro-daily", {}) is None
+    assert collectors.watchlist_block("ls", {}) is None
+
+
+def test_prefs_access_means_aws_credentials_are_present():
+    assert collectors.prefs_access({}) is False
+    assert collectors.prefs_access({"AWS_ACCESS_KEY_ID": "x"}) is False
+    assert collectors.prefs_access({"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "y"}) is True
+    assert collectors.prefs_access({"AWS_PROFILE": "p"}) is True
+    assert collectors.prefs_access({"AWS_WEB_IDENTITY_TOKEN_FILE": "/t"}) is True
+    assert collectors.prefs_access({"AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://x"}) is True
+    assert collectors.prefs_access({"AWS_PROFILE": "  "}) is False
+    # With prefs access an empty watchlist is allowed: the handler scans prefs.
+    assert collectors.watchlist_block("daily-prices", {"AWS_PROFILE": "p"}) is None
+    # The Mac preflight ignores the Mac's own credentials, because the Job pod has none.
+    assert collectors.watchlist_block("daily-prices", {"AWS_PROFILE": "p"}, assume_no_prefs=True)
+
+
+def test_blank_watchlist_is_dropped_only_when_prefs_can_take_over():
+    prepared = collectors.prepare_collect_env({"WATCHLIST_TICKERS": "  ", "AWS_PROFILE": "p"})
+    assert "WATCHLIST_TICKERS" not in prepared
+    assert collectors.watchlist_block("daily-prices", {"WATCHLIST_TICKERS": "  ", "AWS_PROFILE": "p"}) is None
+    assert collectors.watchlist_block("daily-prices", {"WATCHLIST_TICKERS": "  "})
+
+
+def test_run_chain_refuses_before_any_collector_runs_when_the_watchlist_is_empty(monkeypatch, tmp_path, capsys):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    monkeypatch.setenv("API_KEY_ALPACA_KEY_ID", "x")
+    monkeypatch.setenv("API_KEY_ALPACA_SECRET_KEY", "x")
+    assert collectors.run_chain("daily-prices", tmp_path / "lake") == 1
+    assert calls == []
+    assert "needs a watchlist" in capsys.readouterr().err
+    assert not (tmp_path / "lake").exists()
+    # macro-daily itself does not read the watchlist, but its trend-metrics follow-up does.
+    monkeypatch.setenv("API_KEY_FRED", "x")
+    assert collectors.run_chain("macro-daily", tmp_path / "lake") == 1
+    assert [name for name, _event in calls] == ["macro-daily"]
+    assert "invdash collect trend-metrics needs a watchlist" in capsys.readouterr().err
+    # Setting the list lets the same run through.
+    calls.clear()
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA")
+    assert collectors.run_chain("macro-daily", tmp_path / "lake") == 0
+    assert [name for name, _event in calls] == ["macro-daily", "trend-metrics"]
+
+
+def test_dashboard_build_and_ticker_added_refuse_an_empty_watchlist(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    assert collectors.run_dashboard_build(tmp_path / "lake") == 1
+    assert "invdash collect dashboard-build needs a watchlist" in capsys.readouterr().err
+    assert collectors.run_ticker_added(tmp_path / "lake") == 1
+    assert "invdash collect ticker-added needs a watchlist" in capsys.readouterr().err
+    assert calls == []
+    assert not (tmp_path / "lake").exists()
+    # With prefs access there is simply no local list to compare, which is not an error.
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    assert collectors.run_ticker_added(tmp_path / "lake") == 0
+    assert "no local watchlist to compare" in capsys.readouterr().err
+
+
+def test_watchlist_check_command_is_the_make_collect_preflight(monkeypatch, capsys):
+    monkeypatch.setenv("AWS_PROFILE", "p")  # the Mac's credentials must not count
+    assert collectors.main(["watchlist-check", "daily-prices"]) == 1
+    assert "needs a watchlist" in capsys.readouterr().err
+    assert collectors.main(["watchlist-check", "macro-daily"]) == 0
+    assert collectors.main(["watchlist-check", "seed"]) == 0
+    monkeypatch.setenv("WATCHLIST_TICKERS", "AAA,BBB")
+    assert collectors.main(["watchlist-check", "daily-prices"]) == 0
+    assert collectors.main(["watchlist-check"]) == 2
+
+
+def _stub_kubectl(tmp_path, watchlist):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "kubectl.log"
+    stub = bin_dir / "kubectl"
+    stub.write_text(
+        "#!/bin/bash\n"
+        f'echo "$*" >> {log}\n'
+        'case "$*" in\n'
+        '  *"get cronjob invdash-sync"*) printf "%s" "localhost:5001/hcd-data-jobs:dev-test" ;;\n'
+        '  *"get configmap invdash-collector-config"*) printf "%s" "$STUB_WATCHLIST" ;;\n'
+        "esac\n"
+        "exit 0\n"
+    )
+    stub.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["STUB_WATCHLIST"] = watchlist
+    env["AWS_PROFILE"] = "mac-only"
+    return env, log
+
+
+def test_make_collect_fails_before_creating_a_job_when_the_configmap_has_no_watchlist(tmp_path):
+    env, log = _stub_kubectl(tmp_path, "")
+    blocked = subprocess.run(
+        ["bash", str(SCRIPTS / "invdash-collect-job.sh"), "daily-prices", "60"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert blocked.returncode == 1
+    assert "invdash collect daily-prices needs a watchlist" in blocked.stderr
+    assert "make collect-secrets" in blocked.stderr
+    calls = log.read_text()
+    assert "apply" not in calls and "delete job" not in calls
+
+    # A collector that never reads the watchlist is not stopped.
+    allowed = subprocess.run(
+        ["bash", str(SCRIPTS / "invdash-collect-job.sh"), "macro-daily", "60"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+    assert "apply -f" in log.read_text()
+
+
+def test_make_collect_runs_a_watchlist_collector_once_the_configmap_has_symbols(tmp_path):
+    env, log = _stub_kubectl(tmp_path, "AAA,BBB")
+    done = subprocess.run(
+        ["bash", str(SCRIPTS / "invdash-collect-job.sh"), "daily-prices", "60"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "apply -f" in log.read_text()
+    assert "wait --for=condition=complete job/invdash-manual-daily-prices" in log.read_text()
+
+
+def test_collect_secrets_warns_without_failing_when_no_watchlist_is_set(tmp_path):
+    env_file = tmp_path / "collectors.env"
+    env_file.write_text("API_KEY_FRED=sentinel-fred-value\n")
+    env = os.environ.copy()
+    env.update({"INVDASH_COLLECTORS_ENV": str(env_file), "HOME": str(tmp_path)})
+    for name in ("WATCHLIST_TICKERS", "INVDASH_BUCKET", "INVDASH_MIRROR_ACCESS_KEY_ID", "INVDASH_MIRROR_SECRET_ACCESS_KEY",
+                 "INVDASH_RA_TRUST_ANCHOR_ARN", "INVDASH_RA_PROFILE_ARN", "INVDASH_WRITE_ROLE_ARN",
+                 "INVDASH_RA_CERT_FILE", "INVDASH_RA_KEY_FILE"):
+        env.pop(name, None)
+    without = subprocess.run(["bash", str(SCRIPTS / "invdash-collectors-secret.sh"), "--dry-run"],
+                             capture_output=True, text=True, env=env, check=False)
+    assert without.returncode == 0, without.stderr
+    assert "warning: WATCHLIST_TICKERS is not set" in without.stderr
+    assert "sentinel-fred-value" not in without.stdout + without.stderr
+    env_file.write_text("API_KEY_FRED=sentinel-fred-value\nWATCHLIST_TICKERS=AAA,BBB\n")
+    withlist = subprocess.run(["bash", str(SCRIPTS / "invdash-collectors-secret.sh"), "--dry-run"],
+                              capture_output=True, text=True, env=env, check=False)
+    assert withlist.returncode == 0, withlist.stderr
+    assert "warning: WATCHLIST_TICKERS" not in withlist.stderr
+    assert "configmap invdash-collector-config key: WATCHLIST_TICKERS" in withlist.stdout
+
+
+def test_watchlist_example_stays_a_placeholder_and_the_configmap_stays_empty():
+    example = (ROOT / "deploy" / "collectors" / "collectors.env.example").read_text()
+    assert "\nWATCHLIST_TICKERS=\n" in example
+    config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
+    assert config["data"]["WATCHLIST_TICKERS"] == ""
+    assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"

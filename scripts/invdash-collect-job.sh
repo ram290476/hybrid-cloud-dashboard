@@ -25,6 +25,12 @@ if [ -z "$image" ]; then
 fi
 
 root="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+
+# Fail before creating the Job when this collector reads the watchlist and the
+# ConfigMap has none. The pod has no AWS credentials, so it cannot fall back to
+# the prefs table. The value is read from the ConfigMap, not from this shell.
+watchlist="$(kubectl --context "$context" -n hcd get configmap invdash-collector-config -o jsonpath='{.data.WATCHLIST_TICKERS}' 2>/dev/null || true)"
+WATCHLIST_TICKERS="$watchlist" python3 "$root/scripts/invdash_collectors.py" watchlist-check "$name"
 job="invdash-manual-${name}"
 manifest="$(mktemp)"
 trap 'rm -f "$manifest"' EXIT
