@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 _SCRIPTS = Path(__file__).resolve().parent
@@ -129,6 +130,45 @@ FOLLOW_UPS = {
 }
 
 BY_NAME = {spec.name: spec for spec in COLLECTORS}
+
+# Local stand-ins for the EventBridge rules that start other jobs on AWS. They
+# are kube-native: a pending marker in the lake plus plain CronJobs. Nothing is
+# published to AWS, and INVDASH_CUTOVER_GATE is not touched.
+#
+# dashboard-build: AWS runs it on a weekday batch schedule and on 'Job Finished'
+# events from the jobs below. A Job Finished event only marks the dashboard
+# pending (the handler skips inside its 2 hour window), and the schedule
+# publishes when pending. Locally a finished collector writes the same pending
+# marker and the dashboard-build CronJob publishes it.
+DASHBOARD_SCHEDULE = "45 7,9,11,13,15,17,19,21 * * 1-5"
+DASHBOARD_DEBOUNCE_KEY = "serving/dashboard-build/_debounce.json"
+# job:D4, TREND, Q1, SHORT, OPTIONS, RECONCILE, H1, H2, H3, D5, M1, SEC, FUND.
+# BACKFILL counts only when it completed a ticker.
+DASHBOARD_TRIGGERS = frozenset(
+    {
+        "daily-prices",
+        "trend-metrics",
+        "q1-fundamentals",
+        "short-interest",
+        "options-daily",
+        "price-reconcile",
+        "hourly-prices",
+        "news-sentiment",
+        "regulatory-feeds",
+        "gov-contracts",
+        "release-day",
+        "sec-filings",
+        "fund-filings",
+    }
+)
+
+# ticker-added: AWS publishes one TickerAdded event per new watchlist symbol.
+# Locally the watchlist is ConfigMap WATCHLIST_TICKERS, so a CronJob compares it
+# with the symbols it has already handled and runs the same collectors.
+TICKER_ADDED_SCHEDULE = "*/10 * * * *"
+TICKER_ADDED_JOBS = ("q1-fundamentals", "short-interest", "backfill", "sec-filings", "fund-filings")
+WATCHLIST_SEEN_KEY = "_hybrido/watchlist-seen.json"
+LOCAL_JOBS = ("dashboard-build", "ticker-added")
 
 
 def api_key_env(name: str) -> str:
@@ -609,6 +649,36 @@ def render_cronjob(spec: Collector) -> str:
     )
 
 
+def render_local_cronjob(kind: str, job_id: str, schedule: str, deadline: int, starting_deadline: int) -> str:
+    """CronJob for a local stand-in job (dashboard-build, ticker-added). Same shape as a collector."""
+    body = _pod_spec("collect", [kind], deadline)
+    return "\n".join(
+        [
+            "apiVersion: batch/v1",
+            "kind: CronJob",
+            "metadata:",
+            f"  name: invdash-{kind}",
+            "  labels:",
+            "    app: invdash-collector",
+            f"    invdash.collector/name: {kind}",
+            f"    invdash.collector/job-id: {job_id}",
+            "spec:",
+            f"  timeZone: {TIMEZONE}",
+            f"  schedule: {json.dumps(schedule)}",
+            "  suspend: true",
+            "  concurrencyPolicy: Forbid",
+            "  successfulJobsHistoryLimit: 1",
+            "  failedJobsHistoryLimit: 2",
+            f"  startingDeadlineSeconds: {starting_deadline}",
+            "  jobTemplate:",
+            "    spec:",
+            "      backoffLimit: 1",
+            "      ttlSecondsAfterFinished: 86400",
+            _indent(body, 6),
+        ]
+    )
+
+
 def render_sync_cronjob() -> str:
     body = _pod_spec("sync", ["sync"], 7200)
     return "\n".join(
@@ -644,17 +714,21 @@ def render_workloads() -> str:
             f"# investor-dashboard pin {INVDASH_REF}",
             "# CronJob timeZone is America/New_York. Kubernetes has no year field and no '?'.",
             "# Sync is hourly at minute 40 on weekdays. The investor-dashboard contract does not set that cadence.",
-            "# suspend is true until the Job Finished cutover gate. This file does not disable AWS schedules.",
+            "# suspend is true until the cutover gate is opened. This file does not disable AWS schedules.",
             "# trend-metrics and q2-company-ir-extract have no CronJob.",
+            "# dashboard-build and ticker-added are the local stand-ins for the EventBridge rules that",
+            "# start them on AWS. See docs/invdash-collectors.md.",
         ]
     )
     docs = [render_sync_cronjob()]
     docs.extend(render_cronjob(spec) for spec in scheduled())
+    docs.append(render_local_cronjob("dashboard-build", "DASHBOARD", DASHBOARD_SCHEDULE, 3600, 3600))
+    docs.append(render_local_cronjob("ticker-added", "TICKER", TICKER_ADDED_SCHEDULE, 21600, 600))
     return header + "\n" + "\n---\n".join(docs) + "\n"
 
 
 def manual_job_name(kind: str) -> str:
-    if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "sync-serving-json", "seed", "ls"}:
+    if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "sync-serving-json", "seed", "ls", *LOCAL_JOBS}:
         raise SystemExit(f"unknown job {kind}")
     return f"invdash-manual-{kind}"
 
@@ -673,6 +747,8 @@ def render_job(kind: str, image: str | None = None) -> str:
         command = collect_command(kind)
         deadline = BY_NAME[kind].active_deadline_seconds
         label = kind
+    elif kind in LOCAL_JOBS:
+        mode, args, deadline, label = "collect", [kind], 21600 if kind == "ticker-added" else 3600, kind
     elif kind == "sync":
         mode, args, deadline, label = "sync", ["sync"], 7200, "sync"
     elif kind == "sync-dry-run":
@@ -726,7 +802,7 @@ def render_configmap() -> str:
             '  AWS_EC2_METADATA_DISABLED: "true"',
             "  # Stays false until the AWS job:Q2C?partial rule is disabled.",
             '  INVDASH_Q2_EXTRACT_ENABLED: "false"',
-            "  # Stays false until local runs emit Job Finished. This cluster does not disable AWS schedules.",
+            "  # Stays false until the cutover is opened. This cluster does not disable AWS schedules.",
             '  INVDASH_CUTOVER_GATE: "false"',
             "  # PelFi mirror directory. --lake-dir must be a different path. Matches make invdash-mirror.",
             f"  HYBRIDO_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
@@ -800,21 +876,28 @@ def catalog_text() -> str:
         keys = ", ".join(api_key_env(name) for name in spec.api_keys) or "-"
         rows.append(f"{spec.name}\t{spec.job_id}\t{when}\tfollow={chain}\tkeys={keys}")
     rows.append(f"sync\tSYNC\t{SYNC_SCHEDULE} {TIMEZONE}\tfollow=-\tkeys=-")
+    rows.append(f"dashboard-build\tDASHBOARD\t{DASHBOARD_SCHEDULE} {TIMEZONE}\tpending-marker=local\tkeys=-")
+    rows.append(f"ticker-added\tTICKER\t{TICKER_ADDED_SCHEDULE} {TIMEZONE}\truns={','.join(TICKER_ADDED_JOBS)}\tkeys=-")
     rows.append(f"prefixes\t{len(seed.PREFIXES)}")
     rows.append(f"image-ref\t{INVDASH_REF}")
     return "\n".join(rows) + "\n"
 
 
-def run_local_collect(name: str, lake_dir: Path, env: dict) -> tuple[int, dict | None]:
+def run_local_collect(
+    name: str, lake_dir: Path, env: dict, event: dict | None = None
+) -> tuple[int, dict | None]:
+    argv = [
+        sys.executable,
+        "services/data-jobs/scripts/local_collect.py",
+        "run",
+        name,
+        "--lake-dir",
+        str(lake_dir),
+    ]
+    if event is not None:
+        argv.extend(["--event", json.dumps(event, separators=(",", ":"))])
     proc = subprocess.run(
-        [
-            sys.executable,
-            "services/data-jobs/scripts/local_collect.py",
-            "run",
-            name,
-            "--lake-dir",
-            str(lake_dir),
-        ],
+        argv,
         cwd=REPO_ROOT,
         env=env,
         text=True,
@@ -859,6 +942,7 @@ def run_chain(name: str, lake_dir: Path) -> int:
     code, result = run_local_collect(name, lake_dir, env)
     if code != 0:
         return code
+    mark_dashboard_pending(name, result, lake_dir)
     first_failure = 0
     for follow in follow_ups(name, result):
         follow_missing = missing_inputs(follow)
@@ -867,10 +951,176 @@ def run_chain(name: str, lake_dir: Path) -> int:
             if first_failure == 0:
                 first_failure = 1
             continue
-        follow_code, _follow_result = run_local_collect(follow, lake_dir, env)
-        if follow_code != 0 and first_failure == 0:
+        follow_code, follow_result = run_local_collect(follow, lake_dir, env)
+        if follow_code == 0:
+            mark_dashboard_pending(follow, follow_result, lake_dir)
+        elif first_failure == 0:
             first_failure = follow_code
     return first_failure
+
+
+def tickers_completed_of(result) -> int:
+    if not isinstance(result, dict):
+        return 0
+    raw = result.get("tickers_completed")
+    if raw is None and isinstance(result.get("result"), dict):
+        raw = result["result"].get("tickers_completed")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
+def triggers_dashboard(name: str, result) -> bool:
+    """True when a finished collector would have started dashboard-build on AWS."""
+    if name == "backfill":
+        return tickers_completed_of(result) > 0
+    return name in DASHBOARD_TRIGGERS
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+    tmp.chmod(0o600)
+    os.replace(tmp, path)
+
+
+def _read_json_file(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def mark_dashboard_pending(name: str, result, lake_dir: Path, now: datetime | None = None) -> bool:
+    """Local 'Job Finished': mark serving/dashboard-build/_debounce.json pending.
+
+    This is what dashboard_build.handler writes when a job event arrives inside
+    its window. The dashboard-build CronJob publishes when pending is true. A
+    failure here never fails the collector Job.
+    """
+    if not triggers_dashboard(name, result):
+        return False
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
+    path = lake_dir / DASHBOARD_DEBOUNCE_KEY
+    try:
+        state = _read_json_file(path)
+        state = dict(state) if isinstance(state, dict) else {}
+        state["pending"] = True
+        state["pending_since"] = state.get("pending_since") or stamp
+        state["last_trigger"] = name
+        _atomic_write_json(path, state)
+    except OSError as exc:
+        print(f"could not mark dashboard-build pending after {name}: {exc}", file=sys.stderr)
+        return False
+    print(f"dashboard-build marked pending after {name}")
+    return True
+
+
+def run_dashboard_build(lake_dir: Path) -> int:
+    """Run dashboard_build.handler with the weekday schedule event against the local lake.
+
+    The handler builds only when the pending marker is set (or it has never
+    built). It reads and writes the lake directory. Nothing is uploaded.
+    """
+    if seed.lake_overlaps_mirror(lake_dir):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.update(prepare_collect_env())
+    scripts = str(REPO_ROOT / "services" / "data-jobs" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    try:
+        import local_collect  # type: ignore[import-not-found]
+
+        local_collect.prepare_env(lake_dir)
+        local_collect.install_import_path()
+        import dashboard_build  # type: ignore[import-not-found]
+
+        result = dashboard_build.handler({"source": "schedule"}, local_collect._Context("dashboard-build"))
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report and fail the Job
+        print(f"dashboard-build failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    json.dump({"collector": "dashboard-build", "result": result}, sys.stdout, default=str)
+    sys.stdout.write("\n")
+    return 0
+
+
+def parse_watchlist(raw) -> list[str]:
+    seen: list[str] = []
+    for part in str(raw or "").replace("\n", ",").split(","):
+        symbol = part.strip().upper()
+        if symbol and symbol not in seen:
+            seen.append(symbol)
+    return seen
+
+
+def ticker_added_event(ticker: str) -> dict:
+    """Same shape prefs_api publishes: one TickerAdded event per symbol."""
+    return {"source": "hybrido.local", "detail-type": "TickerAdded", "detail": {"ticker": ticker}}
+
+
+def run_ticker_added(lake_dir: Path) -> int:
+    """Run the ticker-added collectors for symbols new in WATCHLIST_TICKERS.
+
+    The first run records the current list as the baseline and starts nothing,
+    so enabling this does not re-collect the whole watchlist. A symbol is
+    recorded only after every collector finished for it, so a failure retries on
+    the next run. Collectors upsert, so a retry is safe.
+    """
+    if seed.lake_overlaps_mirror(lake_dir):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
+    current = parse_watchlist(os.environ.get("WATCHLIST_TICKERS"))
+    if not current:
+        print(
+            "WATCHLIST_TICKERS is empty, so there is no local watchlist to compare. "
+            "Set it with make collect-secrets. See docs/invdash-collectors.md.",
+            file=sys.stderr,
+        )
+        return 0
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    path = lake_dir / WATCHLIST_SEEN_KEY
+    stored = _read_json_file(path)
+    if not isinstance(stored, dict) or not isinstance(stored.get("tickers"), list):
+        _atomic_write_json(path, {"tickers": current})
+        print(f"recorded the baseline watchlist of {len(current)} symbols; no collectors started")
+        return 0
+    handled = parse_watchlist(",".join(str(item) for item in stored["tickers"]))
+    added = [symbol for symbol in current if symbol not in handled]
+    if not added:
+        print("no new watchlist symbols")
+        return 0
+    env = prepare_collect_env()
+    failed = False
+    completed = [symbol for symbol in handled if symbol in current]
+    for symbol in added:
+        symbol_ok = True
+        for name in TICKER_ADDED_JOBS:
+            missing = missing_inputs(name)
+            if missing:
+                print(missing_inputs_message(name, missing), file=sys.stderr)
+                symbol_ok = False
+                continue
+            code, result = run_local_collect(name, lake_dir, env, event=ticker_added_event(symbol))
+            if code == 0:
+                mark_dashboard_pending(name, result, lake_dir)
+            else:
+                symbol_ok = False
+        if symbol_ok:
+            completed.append(symbol)
+        else:
+            failed = True
+    _atomic_write_json(path, {"tickers": completed})
+    return 1 if failed else 0
 
 
 def install_write_profile() -> None:
@@ -901,9 +1151,10 @@ def cutover_open(env: dict | None = None) -> bool:
 
 def cutover_block_message() -> str:
     return (
-        "invdash sync upload is off. Local runs do not emit Job Finished events, "
-        "so the hard cutover gate is not met. The CronJobs stay suspended. "
-        "This cluster does not disable AWS schedules. A dry-run does not upload. "
+        "invdash sync upload is off. The cutover gate is closed. AWS schedules are "
+        "still on, and this cluster does not disable them. The CronJobs stay "
+        "suspended. The local Job Finished equivalent (dashboard-build pending "
+        "marker and ticker-added) does not open the gate. A dry-run does not upload. "
         "See docs/invdash-collectors.md."
     )
 
@@ -960,7 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help"}:
         print(
-            "usage: invdash_collectors.py list|render|job|run|sync|seed|ls",
+            "usage: invdash_collectors.py list|render|job|run|dashboard-build|ticker-added|sync|seed|ls",
             file=sys.stderr,
         )
         return 2
@@ -997,6 +1248,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
         return run_chain(argv[1], lake)
+    if command == "dashboard-build":
+        return run_dashboard_build(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
+    if command == "ticker-added":
+        return run_ticker_added(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "sync":
         dry = "--dry-run" in argv[1:]
         include_json = "--include-serving-json" in argv[1:]

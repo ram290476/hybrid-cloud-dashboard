@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-secrets collect-render
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-dashboard-build collect-ticker-added collect-secrets collect-render
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -82,6 +82,15 @@ collect-sync-serving-json:
 
 collect-ls:
 	@$(MAKE) collect NAME=ls TIMEOUT=300
+
+# Local stand-ins for the EventBridge rules. dashboard-build publishes when a
+# finished collector left it pending. ticker-added runs the ticker-added
+# collectors for symbols new in WATCHLIST_TICKERS. Neither uploads anything.
+collect-dashboard-build:
+	@$(MAKE) collect NAME=dashboard-build TIMEOUT=3600
+
+collect-ticker-added:
+	@$(MAKE) collect NAME=ticker-added TIMEOUT=21600
 
 sync-status:
 	@set -a && . ./scripts/hcd-sync-env.sh && set +a && cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once
