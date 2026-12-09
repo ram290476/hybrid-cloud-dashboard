@@ -2,6 +2,23 @@
 
 Shared market UI is copied from `ram290476/investor-dashboard` `main`. The next sync starts after the latest entry.
 
+## 2026-12-09 — `edf22a0`
+
+Reviewed `bc235075f00691979e77e5c077d8a0d4be153e8f..edf22a0b1d7c89fa27f7c9340c0f08e61867ec6c` (one commit). The previous recorded source is `bc23507` (#105).
+
+**Upstream:** `edf22a0b1d7c89fa27f7c9340c0f08e61867ec6c` — "Show margin rates when a dollar series hides a turn" (investor-dashboard #344, refs #343).
+
+**Ported:** `frontend/deep-dive.js` abbreviates the catalog title `margin rates` to `Margins` and formats quarterly-table cells whose column unit is `ratio` or `percent` with `formatDeepValue`, so a 0.5284 ratio renders as 52.8% in the closed details table. `frontend/deep-dive.test.js` covers that chip and a gross-margin headline card (percent, QoQ, YoY, sparkline, inflection label, pending review, closed quarterly detail). `docs/deep-dive-plan/README.md` records the recomputed MRVL quarter (ended 2026-10-31) and the derived gross and operating margin rates.
+
+**Skipped:**
+
+- `services/data-jobs/src/functions/company_ir/catalog/MRVL.json` and `services/data-jobs/tests/test_deep_dive.py` declare the `gross_margin` and `operating_margin` ratios and assemble them at serve time. This repo does not vendor those files. They arrive when `INVDASH_REF` moves to `edf22a0` or later. The pin stays `bc235075f00691979e77e5c077d8a0d4be153e8f`.
+- `docs/deep-dive.md` adds one sentence on catalog `derived` ratios. This repo has no `docs/deep-dive.md`. The only mention is this log noting the skip.
+
+**Hybrid behavior kept:** `frontend/hybrid.html`, local `config.json` dev auth (`authMode: dev`, `DEV_INJECT_TOKEN`), the facade, and `hcd-sync` are unchanged.
+
+Issue #112.
+
 ## 2026-12-03 — `e1b2995`
 
 Reviewed `1e6d5c045006c89bd66f2c21624ded9df597ef6c..e1b2995ba3e2ee4cad3671261c710ea4a87d1e77` (one commit). The previous sync stopped at `1e6d5c0` (#77).
