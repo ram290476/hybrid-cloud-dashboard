@@ -11,12 +11,14 @@ Image pin is investor-dashboard main after pull request 339 merged.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 _SCRIPTS = Path(__file__).resolve().parent
 if str(_SCRIPTS) not in sys.path:
@@ -168,19 +170,57 @@ DASHBOARD_TRIGGERS = frozenset(
 TICKER_ADDED_SCHEDULE = "*/10 * * * *"
 TICKER_ADDED_JOBS = ("q1-fundamentals", "short-interest", "backfill", "sec-filings", "fund-filings")
 WATCHLIST_SEEN_KEY = "_hybrido/watchlist-seen.json"
-# stock-payloads: local serve of per-stock JSON from the lake. AWS still runs
-# deep-dive-collect and fund-profile. This job calls the pinned builders
-# (company_ir.run_serve and dashboard_build.publish_fund_documents) and does
-# not collect. Monday 08:15 America/New_York, after those AWS hours. Suspended.
+# stock-payloads: local serve of per-stock JSON from the lake. It calls the
+# pinned builders (company_ir.run_serve and dashboard_build.publish_fund_documents)
+# and does not collect. fund-profile and deep-dive-collect are separate lake
+# CronJobs below and stay suspended. Monday 08:15 America/New_York.
 STOCK_PAYLOADS_JOB = "stock-payloads"
 STOCK_PAYLOADS_SCHEDULE = "15 8 * * 1"
-LOCAL_JOBS = ("dashboard-build", "ticker-added", STOCK_PAYLOADS_JOB)
+
+# JSON collectors that local_collect.py lists under AWS_JSON_JOBS. The handlers
+# write the same keys as files when LAKE_LOCAL_DIR is set. They are not in
+# COLLECTORS, so `local_collect.py run` cannot start them. The CronJobs call
+# the handlers from this module and stay suspended.
+# Deadlines: fund-profile and deep-dive-collect match the Lambda timeout in
+# investor-dashboard var.jobs. Q2C's Lambda is 300s (COLLECT_BUDGET_S is 280);
+# the local crawl budget is 1800s so a weekly company-IR collect can finish.
+# The stub context reports that same number from get_remaining_time_in_millis.
+FUND_PROFILE_JOB = "fund-profile"
+DEEP_DIVE_JOB = "deep-dive-collect"
+Q2C_JOB = "q2-company-ir-collect"
+JSON_LAKE_JOBS: tuple[Collector, ...] = (
+    Collector(FUND_PROFILE_JOB, "FUNDPROFILE", "cron(0 8 ? * MON *)", active_deadline_seconds=120),
+    Collector(DEEP_DIVE_JOB, "DEEP", "cron(0 8 ? * MON *)", active_deadline_seconds=300),
+    Collector(
+        Q2C_JOB,
+        "Q2C",
+        "cron(15 7 ? * MON-FRI *)",
+        needs_sec_ua=True,
+        active_deadline_seconds=1800,
+    ),
+)
+JSON_LAKE_BY_NAME = {spec.name: spec for spec in JSON_LAKE_JOBS}
+# module, handler. Q2C calls collect_handler only. extract_handler stays unused.
+JSON_LAKE_HANDLERS = {
+    FUND_PROFILE_JOB: ("fund_profile", "handler"),
+    DEEP_DIVE_JOB: ("deep_dive", "handler"),
+    Q2C_JOB: ("company_ir", "collect_handler"),
+}
+# fund-profile matches AWS dashboard-build trigger job:FUNDPROFILE.
+# deep-dive-collect marks the local dashboard pending as well (issue #119).
+# AWS job:DEEP?partial starts q2-company-ir-serve, which stays on AWS.
+# Q2C does not mark. AWS job:Q2C?partial starts extract, which stays refused.
+JSON_LAKE_DASHBOARD_TRIGGERS = frozenset({FUND_PROFILE_JOB, DEEP_DIVE_JOB})
+LOCAL_JOBS = ("dashboard-build", "ticker-added", STOCK_PAYLOADS_JOB, *tuple(JSON_LAKE_BY_NAME))
 
 # Jobs whose handlers read the watchlist (universe.collection_universe or
 # watchlist_universe over user_ticker_union). macro-daily, q1-fundamentals,
-# gov-contracts, backfill and q2-company-ir-extract do not. With LOCAL_COLLECT=1
+# gov-contracts, backfill, q2-company-ir-extract, and fund-profile do not.
+# fund-profile reads the fund map already on the lake. With LOCAL_COLLECT=1
 # a non-empty WATCHLIST_TICKERS is the whole user-ticker input. When it is
 # empty the handler scans the DynamoDB prefs table, which needs AWS credentials.
+# deep-dive-collect and q2-company-ir-collect never take that fallback: the run
+# drops cloud credentials and writes only to the lake.
 WATCHLIST_JOBS = frozenset(
     {
         "daily-prices",
@@ -197,8 +237,11 @@ WATCHLIST_JOBS = frozenset(
         "dashboard-build",
         "ticker-added",
         "stock-payloads",
+        DEEP_DIVE_JOB,
+        Q2C_JOB,
     }
 )
+JSON_LAKE_WATCHLIST = frozenset({DEEP_DIVE_JOB, Q2C_JOB})
 # Environment that gives boto3 a way to sign a DynamoDB request. The collector
 # Job and CronJob manifests set none of these, so a pod has no prefs access.
 AWS_CREDENTIAL_ENV = (
@@ -277,6 +320,16 @@ def q2_block_message() -> str:
     )
 
 
+def q2_collect_note() -> str:
+    """Shown when a local Q2C collect finishes in a state that would start extract on AWS."""
+    return (
+        "q2-company-ir-collect does not run q2-company-ir-extract. "
+        "Dash's job:Q2C?partial rule still starts extract on AWS when the collect "
+        "outcome is success or partial. Leave INVDASH_Q2_EXTRACT_ENABLED false until "
+        "that rule is disabled. See docs/invdash-collectors.md."
+    )
+
+
 def q2_blocked(env: dict | None = None) -> str | None:
     env = os.environ if env is None else env
     if env.get("INVDASH_Q2_EXTRACT_ENABLED", "").strip().lower() == "true":
@@ -284,8 +337,15 @@ def q2_blocked(env: dict | None = None) -> str | None:
     return q2_block_message()
 
 
+def collector_spec(name: str) -> Collector:
+    spec = BY_NAME.get(name) or JSON_LAKE_BY_NAME.get(name)
+    if spec is None:
+        raise KeyError(name)
+    return spec
+
+
 def missing_inputs(name: str, env: dict | None = None) -> list[str]:
-    spec = BY_NAME[name]
+    spec = collector_spec(name)
     env = os.environ if env is None else env
     missing = []
     for key in spec.api_keys:
@@ -451,6 +511,16 @@ def watchlist_block(name: str, env: dict | None = None, assume_no_prefs: bool = 
     """
     if name == STOCK_PAYLOADS_JOB:
         return stock_payload_refuse(env)
+    if name in JSON_LAKE_WATCHLIST:
+        env = os.environ if env is None else env
+        if parse_watchlist(env.get("WATCHLIST_TICKERS")):
+            return None
+        return (
+            f"invdash collect {name} needs a watchlist. WATCHLIST_TICKERS is empty. "
+            "This job writes only to the local lake and does not read the prefs table. "
+            "Set WATCHLIST_TICKERS to comma-separated symbols in ~/.config/invdash-collectors.env, "
+            "run make collect-secrets, then rerun. See docs/invdash-collectors.md."
+        )
     if name not in WATCHLIST_JOBS:
         return None
     env = os.environ if env is None else env
@@ -805,6 +875,8 @@ def render_workloads() -> str:
             "# trend-metrics and q2-company-ir-extract have no CronJob.",
             "# dashboard-build and ticker-added are the local stand-ins for the EventBridge rules that",
             "# start them on AWS. stock-payloads builds serving/stock and serving/funds from the lake.",
+            "# fund-profile, deep-dive-collect, and q2-company-ir-collect write only to the lake PVC.",
+            "# They stay suspended. q2-company-ir-collect does not run q2-company-ir-extract.",
             "# See docs/invdash-collectors.md and docs/stock-payloads.md.",
         ]
     )
@@ -813,6 +885,16 @@ def render_workloads() -> str:
     docs.append(render_local_cronjob("dashboard-build", "DASHBOARD", DASHBOARD_SCHEDULE, 3600, 3600))
     docs.append(render_local_cronjob("ticker-added", "TICKER", TICKER_ADDED_SCHEDULE, 21600, 600))
     docs.append(render_local_cronjob(STOCK_PAYLOADS_JOB, "STOCK", STOCK_PAYLOADS_SCHEDULE, 3600, 3600))
+    for spec in JSON_LAKE_JOBS:
+        docs.append(
+            render_local_cronjob(
+                spec.name,
+                spec.job_id,
+                k8s_schedule(spec),
+                spec.active_deadline_seconds,
+                spec.starting_deadline_seconds,
+            )
+        )
     return header + "\n" + "\n---\n".join(docs) + "\n"
 
 
@@ -820,6 +902,15 @@ def manual_job_name(kind: str) -> str:
     if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "sync-serving-json", "seed", "ls", *LOCAL_JOBS}:
         raise SystemExit(f"unknown job {kind}")
     return f"invdash-manual-{kind}"
+
+
+def local_active_deadline(kind: str) -> int:
+    spec = JSON_LAKE_BY_NAME.get(kind)
+    if spec is not None:
+        return spec.active_deadline_seconds
+    if kind == "ticker-added":
+        return 21600
+    return 3600
 
 
 def render_job(kind: str, image: str | None = None) -> str:
@@ -837,7 +928,7 @@ def render_job(kind: str, image: str | None = None) -> str:
         deadline = BY_NAME[kind].active_deadline_seconds
         label = kind
     elif kind in LOCAL_JOBS:
-        mode, args, deadline, label = "collect", [kind], 21600 if kind == "ticker-added" else 3600, kind
+        mode, args, deadline, label = "collect", [kind], local_active_deadline(kind), kind
     elif kind == "sync":
         mode, args, deadline, label = "sync", ["sync"], 7200, "sync"
     elif kind == "sync-dry-run":
@@ -972,6 +1063,12 @@ def catalog_text() -> str:
         f"stock-payloads\tSTOCK\t{STOCK_PAYLOADS_SCHEDULE} {TIMEZONE}\t"
         "serving/stock and serving/funds from the lake\tkeys=-"
     )
+    for spec in JSON_LAKE_JOBS:
+        keys = "SEC_USER_AGENT" if spec.needs_sec_ua else "-"
+        rows.append(
+            f"{spec.name}\t{spec.job_id}\t{spec.aws_schedule} -> {k8s_schedule(spec)} {TIMEZONE}\t"
+            f"lake-only\tkeys={keys}"
+        )
     rows.append(f"prefixes\t{len(seed.PREFIXES)}")
     rows.append(f"image-ref\t{INVDASH_REF}")
     return "\n".join(rows) + "\n"
@@ -1012,6 +1109,8 @@ def run_local_collect(
 
 
 def run_chain(name: str, lake_dir: Path) -> int:
+    if name in JSON_LAKE_BY_NAME:
+        return run_json_lake_job(name, lake_dir)
     if name not in BY_NAME:
         print(f"unknown collector {name}; try: invdash_collectors.py list", file=sys.stderr)
         return 2
@@ -1076,9 +1175,16 @@ def tickers_completed_of(result) -> int:
 
 
 def triggers_dashboard(name: str, result) -> bool:
-    """True when a finished collector would have started dashboard-build on AWS."""
+    """True when a finished collector should mark the local dashboard pending.
+
+    Parquet jobs follow the AWS dashboard-build trigger list. fund-profile and
+    deep-dive-collect do too (issue #119). q2-company-ir-collect does not: the
+    AWS rule for that outcome starts extract, which stays refused.
+    """
     if name == "backfill":
         return tickers_completed_of(result) > 0
+    if name in JSON_LAKE_DASHBOARD_TRIGGERS:
+        return True
     return name in DASHBOARD_TRIGGERS
 
 
@@ -1487,6 +1593,117 @@ def run_stock_payloads(lake_dir: Path, builders=None) -> int:
     return 0
 
 
+def q2_collect_event(now: datetime | None = None) -> dict:
+    """Monday in America/New_York is the weekly crawl. Other days pass schedule.
+
+    An empty event makes collect_handler return skipped except on Monday or
+    inside an earnings window. The weekday CronJob therefore always passes a
+    reason. Earnings-window days still need {"reason": "schedule"} so the
+    handler can see the window; {"reason": "weekly"} would collect every day.
+    """
+    stamp = now or datetime.now(ZoneInfo(TIMEZONE))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=ZoneInfo(TIMEZONE))
+    else:
+        stamp = stamp.astimezone(ZoneInfo(TIMEZONE))
+    if stamp.weekday() == 0:
+        return {"reason": "weekly"}
+    return {"reason": "schedule"}
+
+
+def json_lake_event(name: str, now: datetime | None = None) -> dict:
+    if name == Q2C_JOB:
+        return q2_collect_event(now)
+    return {}
+
+
+class LakeJobContext:
+    """Stub Lambda context. Remaining time matches the Job's active deadline.
+
+    Q2C subtracts 20 seconds from get_remaining_time_in_millis and uses that as
+    its crawl deadline. invoked_function_arn is the literal local, not an ARN.
+    """
+
+    def __init__(self, name: str, budget_seconds: int):
+        self.function_name = f"local-{name}"
+        self.memory_limit_in_mb = 1024
+        self.invoked_function_arn = "local"
+        self.aws_request_id = "local"
+        self._remaining_ms = int(budget_seconds) * 1000
+
+    def get_remaining_time_in_millis(self) -> int:
+        return self._remaining_ms
+
+
+def load_json_lake_handler(name: str, lake_dir: Path):
+    """Import one pinned handler with LAKE_LOCAL_DIR set and cloud credentials gone."""
+    os.environ.update(prepare_collect_env())
+    _drop_cloud_credentials()
+    os.environ["LOCAL_COLLECT"] = "1"
+    os.environ["LAKE_LOCAL_DIR"] = str(lake_dir.resolve())
+    scripts = str(REPO_ROOT / "services" / "data-jobs" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import local_collect  # type: ignore[import-not-found]
+
+    local_collect.prepare_env(lake_dir)
+    local_collect.install_import_path()
+    module_name, handler_name = JSON_LAKE_HANDLERS[name]
+    module = importlib.import_module(module_name)
+    handler = getattr(module, handler_name)
+    if not callable(handler):
+        raise RuntimeError(f"{module_name}.{handler_name} is not callable")
+    return handler
+
+
+def run_json_lake_job(name: str, lake_dir: Path, now: datetime | None = None) -> int:
+    """Run one JSON collector against the lake PVC. Nothing is uploaded.
+
+    fund-profile calls fund_profile.handler({}). deep-dive-collect calls
+    deep_dive.handler({}). q2-company-ir-collect calls company_ir.collect_handler
+    and does not call extract_handler. A finished fund-profile or deep-dive
+    marks dashboard-build pending. Q2C does not.
+    """
+    if name not in JSON_LAKE_BY_NAME:
+        print(f"unknown collector {name}; try: invdash_collectors.py list", file=sys.stderr)
+        return 2
+    missing = missing_inputs(name)
+    if missing:
+        print(missing_inputs_message(name, missing), file=sys.stderr)
+        return 1
+    blocked = watchlist_block(name)
+    if blocked:
+        print(blocked, file=sys.stderr)
+        return 1
+    if seed.lake_overlaps_mirror(lake_dir):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lake_dir, 0o700)
+    except OSError:
+        pass
+    spec = JSON_LAKE_BY_NAME[name]
+    event = json_lake_event(name, now)
+    context = LakeJobContext(name, spec.active_deadline_seconds)
+    try:
+        handler = load_json_lake_handler(name, lake_dir)
+        result = handler(event, context)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report and fail the Job
+        print(f"{name} failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    status = result.get("status") if isinstance(result, dict) else None
+    if name == Q2C_JOB and status in {"ok", "partial", "success"}:
+        print(q2_collect_note(), file=sys.stderr)
+    if status != "failed":
+        mark_dashboard_pending(name, result, lake_dir)
+    json.dump({"collector": name, "result": result}, sys.stdout, default=str)
+    sys.stdout.write("\n")
+    return 0
+
+
 def install_write_profile() -> None:
     missing = sync_blockers()
     if missing:
@@ -1575,7 +1792,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help"}:
         print(
-            "usage: invdash_collectors.py list|render|job|run|watchlist-check|dashboard-build|ticker-added|stock-payloads|sync|seed|ls",
+            "usage: invdash_collectors.py list|render|job|run|watchlist-check|dashboard-build|"
+            "ticker-added|stock-payloads|fund-profile|deep-dive-collect|q2-company-ir-collect|sync|seed|ls",
             file=sys.stderr,
         )
         return 2
@@ -1628,6 +1846,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_ticker_added(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "stock-payloads":
         return run_stock_payloads(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
+    if command in JSON_LAKE_BY_NAME:
+        return run_json_lake_job(command, Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "sync":
         dry = "--dry-run" in argv[1:]
         include_json = "--include-serving-json" in argv[1:]
