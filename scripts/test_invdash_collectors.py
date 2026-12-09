@@ -272,11 +272,12 @@ def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
     assert (COLLECTORS_DIR / "pvc.yaml").read_text() == collectors.render_pvc()
     assert (COLLECTORS_DIR / "pv.yaml").read_text() == collectors.render_pv()
     docs = [doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc]
-    assert len(docs) == 17
+    assert len(docs) == 18
     names = {doc["metadata"]["name"] for doc in docs}
     assert "invdash-q2-company-ir-extract" not in names
     assert "invdash-trend-metrics" not in names
     assert "invdash-sync" in names
+    assert "invdash-stock-payloads" in names
     for doc in docs:
         assert doc["kind"] == "CronJob"
         assert doc["spec"]["timeZone"] == "America/New_York"
@@ -967,7 +968,9 @@ def test_local_cronjobs_are_suspended_plain_jobs_with_no_aws_publishing():
     assert build["spec"]["timeZone"] == "America/New_York"
     ticker = docs["invdash-ticker-added"]
     assert ticker["spec"]["schedule"] == "*/10 * * * *"
-    for doc, args in ((build, ["dashboard-build"]), (ticker, ["ticker-added"])):
+    stock = docs["invdash-stock-payloads"]
+    assert stock["spec"]["schedule"] == "15 8 * * 1"
+    for doc, args in ((build, ["dashboard-build"]), (ticker, ["ticker-added"]), (stock, ["stock-payloads"])):
         assert doc["kind"] == "CronJob"
         assert doc["spec"]["suspend"] is True
         assert doc["spec"]["concurrencyPolicy"] == "Forbid"
@@ -990,10 +993,12 @@ def test_manual_jobs_exist_for_the_local_stand_ins_and_make_targets_wait_on_them
     makefile = (ROOT / "Makefile").read_text()
     assert "collect-dashboard-build:\n\t@$(MAKE) collect NAME=dashboard-build" in makefile
     assert "collect-ticker-added:\n\t@$(MAKE) collect NAME=ticker-added" in makefile
+    assert "collect-stock-payloads:\n\t@$(MAKE) collect NAME=stock-payloads" in makefile
     planned = subprocess.run(["make", "-n", "collect-dashboard-build"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert planned.returncode == 0 and "invdash-collect-job.sh" in planned.stdout
     assert "dashboard-build" in collectors.catalog_text()
     assert "ticker-added" in collectors.catalog_text()
+    assert "stock-payloads" in collectors.catalog_text()
 
 
 # ---- local watchlist source: WATCHLIST_TICKERS, and a clear failure when it is empty ----
@@ -1014,6 +1019,7 @@ def test_watchlist_jobs_are_the_handlers_that_read_the_universe():
         "trend-metrics",
         "dashboard-build",
         "ticker-added",
+        "stock-payloads",
     }
     for name in collectors.WATCHLIST_JOBS - set(collectors.LOCAL_JOBS):
         assert name in collectors.BY_NAME
@@ -1188,3 +1194,157 @@ def test_watchlist_example_stays_a_placeholder_and_the_configmap_stays_empty():
     config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
     assert config["data"]["WATCHLIST_TICKERS"] == ""
     assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"
+
+
+def _stock_doc(ticker, *, dive=True):
+    document = {
+        "ticker": ticker,
+        "generated_at": "2026-12-06T00:00:00+00:00",
+        "metrics": [{"metric_id": "revenue_gaap", "series": [{"fiscal_period": "2026Q2", "value": 1}]}],
+        "unavailable": [],
+    }
+    if dive:
+        document["deep_dive"] = {"title": "Deep dive", "sections": [{"id": "scoreboard", "title": "Scoreboard"}]}
+    return document
+
+
+def _fund_doc(ticker):
+    return {"ticker": ticker, "schema_version": 1, "status": "ok", "holdings": [], "fund_name": ticker}
+
+
+def test_stock_document_shape_matches_the_serve_builder():
+    assert collectors.stock_document_ok(_stock_doc("TSLA"), "TSLA")
+    assert collectors.stock_document_ok(_stock_doc("NVDA", dive=False), "NVDA")
+    assert not collectors.stock_document_ok({"ticker": "TSLA", "metrics": [], "unavailable": []}, "SPCX")
+    broken = _stock_doc("TSLA")
+    broken["deep_dive"] = {"title": "Deep dive"}
+    assert not collectors.stock_document_ok(broken, "TSLA")
+    assert not collectors.stock_document_ok({"ticker": "TSLA", "unavailable": []}, "TSLA")
+    assert collectors.fund_document_ok(_fund_doc("ARKK"))
+    assert not collectors.fund_document_ok({"ticker": "ARKK", "holdings": []})
+    assert collectors.company_metrics_key("tsla") == "curated/company_metrics/ticker=TSLA/observations.json"
+    assert collectors.deep_dive_observations_key("tsla") == "curated/deep_dive/ticker=TSLA/observations.json"
+
+
+def test_stock_payloads_refuses_an_empty_watchlist_even_when_aws_credentials_exist(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "y")
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monkeypatch.setenv("PREFS_TABLE", "prefs")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    loaded = []
+    monkeypatch.setattr(collectors, "load_stock_builders", lambda lake: loaded.append(lake))
+    lake = tmp_path / "lake"
+    assert collectors.run_stock_payloads(lake) == 1
+    err = capsys.readouterr().err
+    assert "invdash collect stock-payloads needs a watchlist" in err
+    assert "does not read the prefs table" in err
+    assert loaded == []
+    assert not lake.exists()
+    assert collectors.watchlist_block("stock-payloads", {"AWS_PROFILE": "p", "WATCHLIST_TICKERS": ""})
+    assert collectors.watchlist_block("stock-payloads", {"WATCHLIST_TICKERS": "AAA"}) is None
+    assert collectors.main(["watchlist-check", "stock-payloads"]) == 1
+
+
+def test_stock_payloads_skips_missing_tickers_and_still_builds_the_rest(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("WATCHLIST_TICKERS", "tsla, nope, fail, arkk")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "y")
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monkeypatch.setenv("PREFS_TABLE", "prefs")
+    store = {
+        collectors.company_metrics_key("TSLA"): {"rows": [{"metric_id": "revenue_gaap"}]},
+        collectors.company_metrics_key("FAIL"): {"rows": [{"metric_id": "revenue_gaap"}]},
+        collectors.deep_dive_observations_key("TSLA"): {"series": [{"metric_id": "deliveries"}]},
+        collectors.fund_map_key(): {
+            "funds": {
+                "ARKK": {"kind": "fund", "status": "resolved"},
+                "TSLA": {"kind": "operating"},
+            }
+        },
+    }
+    seen = {"served": [], "funds": [], "creds": None}
+
+    def read_json(key):
+        return store.get(key)
+
+    def serve_stock(ticker):
+        seen["creds"] = {
+            "key": os.environ.get("AWS_ACCESS_KEY_ID"),
+            "profile": os.environ.get("AWS_PROFILE"),
+            "prefs": os.environ.get("PREFS_TABLE"),
+        }
+        seen["served"].append(ticker)
+        if ticker == "FAIL":
+            raise RuntimeError("observations unreadable")
+        if ticker == "NOPE":
+            raise AssertionError("missing ticker was served")
+        return _stock_doc(ticker, dive=ticker == "TSLA")
+
+    def publish_funds(tickers):
+        seen["funds"].extend(tickers)
+        ticker = tickers[0]
+        if ticker == "ARKK":
+            return {"arkk": _fund_doc("ARKK")}
+        if ticker == "FAIL":
+            raise RuntimeError("holdings unreadable")
+        return {}
+
+    lake = tmp_path / "lake"
+    assert collectors.run_stock_payloads(lake, builders=(read_json, serve_stock, publish_funds)) == 0
+    captured = capsys.readouterr()
+    assert seen["served"] == ["TSLA", "FAIL"]
+    assert seen["funds"] == ["TSLA", "NOPE", "FAIL", "ARKK"]
+    assert seen["creds"] == {"key": None, "profile": None, "prefs": None}
+    assert "stock-payloads skipped NOPE: missing curated/company_metrics" in captured.err
+    assert "stock-payloads skipped FAIL: RuntimeError: observations unreadable" in captured.err
+    assert "stock-payloads skipped ARKK: missing curated/company_metrics" in captured.err
+    assert "stock-payloads funds skipped FAIL: RuntimeError: holdings unreadable" in captured.err
+    assert "funds skipped TSLA" not in captured.err
+    assert "funds skipped NOPE" not in captured.err
+    payload = json.loads(captured.out.strip().splitlines()[-1])
+    assert payload["collector"] == "stock-payloads"
+    assert payload["result"]["stock"] == ["TSLA"]
+    assert payload["result"]["funds"] == ["ARKK"]
+    assert payload["result"]["chart"].startswith("serving/chart_data")
+    assert any(item["ticker"] == "NOPE" for item in payload["result"]["stock_skipped"])
+
+
+def test_stock_payloads_reports_a_fund_with_no_document_and_rejects_a_bad_stock_shape(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("WATCHLIST_TICKERS", "ARKK,TSLA")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    store = {
+        collectors.company_metrics_key("TSLA"): {"rows": [{"metric_id": "revenue_gaap"}]},
+        collectors.company_metrics_key("ARKK"): {"rows": [{"metric_id": "revenue_gaap"}]},
+        collectors.fund_map_key(): {"funds": {"ARKK": {"kind": "fund"}}},
+        f"curated/fund_universe/is_fund/TSLA.json": {"is_fund": False},
+    }
+
+    def read_json(key):
+        return store.get(key)
+
+    def serve_stock(ticker):
+        if ticker == "TSLA":
+            return {"ticker": "TSLA", "metrics": [{"metric_id": ""}], "unavailable": []}
+        return _stock_doc("ARKK", dive=False)
+
+    def publish_funds(tickers):
+        return {}
+
+    assert collectors.run_stock_payloads(tmp_path / "lake", builders=(read_json, serve_stock, publish_funds)) == 0
+    err = capsys.readouterr().err
+    assert "stock-payloads skipped TSLA:" in err
+    assert "stock-payloads funds skipped ARKK:" in err
+    assert "funds skipped TSLA" not in err
+
+
+def test_stock_payloads_stops_before_builders_when_the_lake_is_the_mirror(monkeypatch, tmp_path, capsys):
+    lake = tmp_path / "lake"
+    monkeypatch.setenv("WATCHLIST_TICKERS", "TSLA")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(lake))
+    called = []
+    monkeypatch.setattr(collectors, "load_stock_builders", lambda path: called.append(path))
+    assert collectors.run_stock_payloads(lake) == 1
+    assert "PelFi mirror" in capsys.readouterr().err
+    assert called == []

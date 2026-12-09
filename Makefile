@@ -97,6 +97,12 @@ collect-dashboard-build:
 collect-ticker-added:
 	@$(MAKE) collect NAME=ticker-added TIMEOUT=21600
 
+# Per-stock serving JSON from the lake. Writes serving/stock/<T>.json (with
+# deep_dive) and serving/funds/<T>.json. Does not upload. See docs/stock-payloads.md.
+.PHONY: collect-stock-payloads
+collect-stock-payloads:
+	@$(MAKE) collect NAME=stock-payloads TIMEOUT=3600
+
 sync-status:
 	@set -a && . ./scripts/hcd-sync-env.sh && set +a && cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once
 

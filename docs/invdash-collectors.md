@@ -164,6 +164,12 @@ The `invdash-ticker-added` CronJob runs `invdash_collectors.py ticker-added` eve
 
 Run it by hand with `make collect-ticker-added`. Patch the list with `make collect-secrets`, which updates the ConfigMap.
 
+### stock-payloads
+
+`make collect-stock-payloads` builds per-stock serving JSON on the lake for every `WATCHLIST_TICKERS` symbol. It calls the pinned investor-dashboard builders (`company_ir.run_serve`, which attaches `deep_dive`, and `dashboard_build.publish_fund_documents`). It does not collect from the network and it does not upload. Chart files stay with `make collect-dashboard-build`. The run order, the lake prefixes, and the still-open publisher from #114 are in [stock-payloads.md](stock-payloads.md).
+
+The CronJob `invdash-stock-payloads` is created with `suspend: true` (`15 8 * * 1`, America/New_York). An empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present. This job does not scan the prefs table.
+
 ## Configuration
 
 Non-secret values are ConfigMap `invdash-collector-config`:
@@ -199,7 +205,7 @@ make collect-secrets                                          # patches ConfigMa
 
 `make collect-secrets` prints `configmap invdash-collector-config key: WATCHLIST_TICKERS` and never the symbols. It warns on stderr, and still creates the Secrets, when `WATCHLIST_TICKERS` is not set.
 
-Jobs that read the watchlist are `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `options-daily`, `price-reconcile`, `release-day`, `sec-filings`, `short-interest`, `fund-filings`, `trend-metrics`, `dashboard-build`, and `ticker-added`. `macro-daily`, `q1-fundamentals`, `gov-contracts`, `backfill`, and `q2-company-ir-extract` do not.
+Jobs that read the watchlist are `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `options-daily`, `price-reconcile`, `release-day`, `sec-filings`, `short-interest`, `fund-filings`, `trend-metrics`, `dashboard-build`, `ticker-added`, and `stock-payloads`. `macro-daily`, `q1-fundamentals`, `gov-contracts`, `backfill`, and `q2-company-ir-extract` do not. `stock-payloads` is stricter than the others: an empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present, and it never scans the prefs table.
 
 An empty `WATCHLIST_TICKERS` with no prefs access is an error for those jobs, not a silent fallback. Each one exits 1 before it starts any collector and prints:
 

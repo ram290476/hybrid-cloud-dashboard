@@ -168,7 +168,13 @@ DASHBOARD_TRIGGERS = frozenset(
 TICKER_ADDED_SCHEDULE = "*/10 * * * *"
 TICKER_ADDED_JOBS = ("q1-fundamentals", "short-interest", "backfill", "sec-filings", "fund-filings")
 WATCHLIST_SEEN_KEY = "_hybrido/watchlist-seen.json"
-LOCAL_JOBS = ("dashboard-build", "ticker-added")
+# stock-payloads: local serve of per-stock JSON from the lake. AWS still runs
+# deep-dive-collect and fund-profile. This job calls the pinned builders
+# (company_ir.run_serve and dashboard_build.publish_fund_documents) and does
+# not collect. Monday 08:15 America/New_York, after those AWS hours. Suspended.
+STOCK_PAYLOADS_JOB = "stock-payloads"
+STOCK_PAYLOADS_SCHEDULE = "15 8 * * 1"
+LOCAL_JOBS = ("dashboard-build", "ticker-added", STOCK_PAYLOADS_JOB)
 
 # Jobs whose handlers read the watchlist (universe.collection_universe or
 # watchlist_universe over user_ticker_union). macro-daily, q1-fundamentals,
@@ -190,6 +196,7 @@ WATCHLIST_JOBS = frozenset(
         "trend-metrics",
         "dashboard-build",
         "ticker-added",
+        "stock-payloads",
     }
 )
 # Environment that gives boto3 a way to sign a DynamoDB request. The collector
@@ -422,12 +429,28 @@ def watchlist_block_message(name: str) -> str:
     )
 
 
+def stock_payload_refuse(env: dict | None = None) -> str | None:
+    """Empty WATCHLIST_TICKERS always refuses. This job never scans the prefs table."""
+    env = os.environ if env is None else env
+    if parse_watchlist(env.get("WATCHLIST_TICKERS")):
+        return None
+    return (
+        "invdash collect stock-payloads needs a watchlist. WATCHLIST_TICKERS is empty. "
+        "This job does not read the prefs table. "
+        "Set WATCHLIST_TICKERS to comma-separated symbols in ~/.config/invdash-collectors.env, "
+        "run make collect-secrets, then rerun. See docs/stock-payloads.md."
+    )
+
+
 def watchlist_block(name: str, env: dict | None = None, assume_no_prefs: bool = False) -> str | None:
     """Message when a watchlist job would run with no watchlist and no prefs access, else None.
 
     assume_no_prefs is for a check made outside the pod (the Mac preflight in
     make collect), where the Mac's own AWS environment says nothing about the Job.
+    stock-payloads refuses an empty list even when AWS credentials are present.
     """
+    if name == STOCK_PAYLOADS_JOB:
+        return stock_payload_refuse(env)
     if name not in WATCHLIST_JOBS:
         return None
     env = os.environ if env is None else env
@@ -781,13 +804,15 @@ def render_workloads() -> str:
             "# suspend is true until the cutover gate is opened. This file does not disable AWS schedules.",
             "# trend-metrics and q2-company-ir-extract have no CronJob.",
             "# dashboard-build and ticker-added are the local stand-ins for the EventBridge rules that",
-            "# start them on AWS. See docs/invdash-collectors.md.",
+            "# start them on AWS. stock-payloads builds serving/stock and serving/funds from the lake.",
+            "# See docs/invdash-collectors.md and docs/stock-payloads.md.",
         ]
     )
     docs = [render_sync_cronjob()]
     docs.extend(render_cronjob(spec) for spec in scheduled())
     docs.append(render_local_cronjob("dashboard-build", "DASHBOARD", DASHBOARD_SCHEDULE, 3600, 3600))
     docs.append(render_local_cronjob("ticker-added", "TICKER", TICKER_ADDED_SCHEDULE, 21600, 600))
+    docs.append(render_local_cronjob(STOCK_PAYLOADS_JOB, "STOCK", STOCK_PAYLOADS_SCHEDULE, 3600, 3600))
     return header + "\n" + "\n---\n".join(docs) + "\n"
 
 
@@ -943,6 +968,10 @@ def catalog_text() -> str:
     rows.append(f"sync\tSYNC\t{SYNC_SCHEDULE} {TIMEZONE}\tfollow=-\tkeys=-")
     rows.append(f"dashboard-build\tDASHBOARD\t{DASHBOARD_SCHEDULE} {TIMEZONE}\tpending-marker=local\tkeys=-")
     rows.append(f"ticker-added\tTICKER\t{TICKER_ADDED_SCHEDULE} {TIMEZONE}\truns={','.join(TICKER_ADDED_JOBS)}\tkeys=-")
+    rows.append(
+        f"stock-payloads\tSTOCK\t{STOCK_PAYLOADS_SCHEDULE} {TIMEZONE}\t"
+        "serving/stock and serving/funds from the lake\tkeys=-"
+    )
     rows.append(f"prefixes\t{len(seed.PREFIXES)}")
     rows.append(f"image-ref\t{INVDASH_REF}")
     return "\n".join(rows) + "\n"
@@ -1203,6 +1232,261 @@ def run_ticker_added(lake_dir: Path) -> int:
     return 1 if failed else 0
 
 
+def company_metrics_key(ticker: str) -> str:
+    """Same key company_ir.curated_observations_key writes at the INVDASH_REF pin."""
+    return f"curated/company_metrics/ticker={ticker.upper()}/observations.json"
+
+
+def deep_dive_observations_key(ticker: str) -> str:
+    """Same key deep_dive.observations_key writes at the INVDASH_REF pin."""
+    return f"curated/deep_dive/ticker={ticker.upper()}/observations.json"
+
+
+def fund_map_key() -> str:
+    return "curated/fund_universe/fund_map.json"
+
+
+def _rows(document) -> list:
+    if isinstance(document, dict) and isinstance(document.get("rows"), list):
+        return document["rows"]
+    return []
+
+
+def stock_lake_ready(read_json, ticker: str) -> bool:
+    """True when the lake has company-metric rows or deep-dive observations for this ticker."""
+    try:
+        metrics = read_json(company_metrics_key(ticker))
+        dive = read_json(deep_dive_observations_key(ticker))
+    except (OSError, ValueError, TypeError):
+        return False
+    if _rows(metrics):
+        return True
+    if not isinstance(dive, dict):
+        return False
+    series = dive.get("series")
+    sources = dive.get("sources")
+    return (isinstance(series, list) and bool(series)) or (isinstance(sources, list) and bool(sources))
+
+
+def stock_document_ok(document, ticker: str) -> bool:
+    """Shape company_ir.run_serve writes, which is what the stock route returns as-is."""
+    if not isinstance(document, dict):
+        return False
+    if str(document.get("ticker") or "").upper() != ticker.upper():
+        return False
+    metrics = document.get("metrics")
+    if not isinstance(metrics, list) or not isinstance(document.get("unavailable"), list):
+        return False
+    for metric in metrics:
+        if not isinstance(metric, dict) or not metric.get("metric_id"):
+            return False
+        if "series" in metric and not isinstance(metric["series"], list):
+            return False
+    dive = document.get("deep_dive")
+    if dive is None:
+        return True
+    return isinstance(dive, dict) and isinstance(dive.get("sections"), list)
+
+
+def fund_document_ok(document) -> bool:
+    """Shape fund_serving.build_fund_document writes. The fund route returns that object."""
+    if not isinstance(document, dict):
+        return False
+    return (
+        isinstance(document.get("ticker"), str)
+        and document.get("ticker")
+        and document.get("schema_version") == 1
+        and isinstance(document.get("status"), str)
+        and isinstance(document.get("holdings"), list)
+    )
+
+
+def fund_expected(read_json, ticker: str) -> bool:
+    """True when the lake fund map or the is_fund stamp says this symbol is a fund."""
+    try:
+        fund_map = read_json(fund_map_key()) or {}
+        stamp = read_json(f"curated/fund_universe/is_fund/{ticker.upper()}.json")
+    except (OSError, ValueError, TypeError):
+        return False
+    funds = fund_map.get("funds") if isinstance(fund_map, dict) else None
+    entry = funds.get(ticker.upper()) if isinstance(funds, dict) else None
+    if isinstance(entry, dict) and entry.get("kind") == "fund":
+        return True
+    return isinstance(stamp, dict) and stamp.get("is_fund") is True
+
+
+def _drop_cloud_credentials() -> None:
+    """Remove anything that would let a builder sign a prefs or lake request."""
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        *AWS_CREDENTIAL_ENV,
+        "PREFS_TABLE",
+    ):
+        os.environ.pop(name, None)
+    os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
+
+
+def load_stock_builders(lake_dir: Path):
+    """Import the pinned serve and fund builders. LAKE_LOCAL_DIR keeps every read on disk."""
+    os.environ.update(prepare_collect_env())
+    _drop_cloud_credentials()
+    scripts = str(REPO_ROOT / "services" / "data-jobs" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import local_collect  # type: ignore[import-not-found]
+
+    local_collect.prepare_env(lake_dir)
+    local_collect.install_import_path()
+    import company_ir  # type: ignore[import-not-found]
+    import dashboard_build  # type: ignore[import-not-found]
+    from lake import read_json, read_parquet_prefix, write_json_and_gzip  # type: ignore[import-not-found]
+
+    bucket = os.environ.get("LAKE_BUCKET")
+
+    def read(key: str):
+        return read_json(key, bucket)
+
+    def serve_stock(ticker: str):
+        def write_json(key: str, obj: dict):
+            if key == f"serving/stock/{ticker}.json" and not stock_document_ok(obj, ticker):
+                raise ValueError(
+                    "serving/stock document is missing ticker, metrics, unavailable, or deep_dive.sections"
+                )
+            return write_json_and_gzip(obj, key, bucket=bucket, cache_seconds=0)
+
+        company_ir.run_serve(
+            {"tickers": [ticker], "status": "ok", "run_status": "ok"},
+            read_json=read,
+            write_json=write_json,
+        )
+        return read(f"serving/stock/{ticker}.json")
+
+    def publish_funds(tickers: list[str]) -> dict:
+        written: dict[str, dict] = {}
+
+        def write(document: dict, key: str):
+            if key.startswith("serving/funds/") and not fund_document_ok(document):
+                raise ValueError("serving/funds document is missing ticker, schema_version, status, or holdings")
+            write_json_and_gzip(document, key, bucket=bucket, cache_seconds=30)
+            if key.startswith("serving/funds/") and isinstance(document, dict):
+                written[str(document.get("ticker") or "").upper()] = document
+
+        now = datetime.now(timezone.utc)
+        dashboard_build.publish_fund_documents(
+            list(tickers),
+            read_json=read,
+            read_rows=lambda prefix: read_parquet_prefix(prefix).to_dicts(),
+            write=write,
+            now=now,
+            generated_at=now.isoformat(timespec="seconds"),
+        )
+        return written
+
+    return read, serve_stock, publish_funds
+
+
+def build_stock_payloads(tickers: list[str], read_json, serve_stock, publish_funds) -> dict:
+    """Build one ticker at a time. A missing or broken ticker is reported and does not stop the rest."""
+    built: list[str] = []
+    skipped: list[dict] = []
+    for ticker in tickers:
+        if not stock_lake_ready(read_json, ticker):
+            skipped.append({
+                "ticker": ticker,
+                "reason": (
+                    "missing curated/company_metrics observations and curated/deep_dive observations"
+                ),
+            })
+            continue
+        try:
+            document = serve_stock(ticker)
+        except Exception as exc:  # noqa: BLE001 - one ticker must not fail the job
+            skipped.append({"ticker": ticker, "reason": f"{type(exc).__name__}: {exc}"})
+            continue
+        if not stock_document_ok(document, ticker):
+            skipped.append({
+                "ticker": ticker,
+                "reason": "serving/stock document is missing ticker, metrics, unavailable, or deep_dive.sections",
+            })
+            continue
+        built.append(ticker)
+    funds_built: list[str] = []
+    funds_skipped: list[dict] = []
+    for ticker in tickers:
+        try:
+            documents = publish_funds([ticker]) or {}
+        except Exception as exc:  # noqa: BLE001 - fund panels must not fail the stock job
+            funds_skipped.append({"ticker": ticker, "reason": f"{type(exc).__name__}: {exc}"})
+            continue
+        if isinstance(documents, dict):
+            documents = {str(key).upper(): value for key, value in documents.items()}
+        document = documents.get(ticker) if isinstance(documents, dict) else None
+        if not isinstance(document, dict):
+            if fund_expected(read_json, ticker):
+                funds_skipped.append({
+                    "ticker": ticker,
+                    "reason": "fund map marks this ticker as a fund but no serving/funds document was written",
+                })
+            continue
+        if not fund_document_ok(document):
+            funds_skipped.append({
+                "ticker": ticker,
+                "reason": "serving/funds document is missing ticker, schema_version, status, or holdings",
+            })
+            continue
+        funds_built.append(ticker)
+    return {
+        "stock": built,
+        "stock_skipped": skipped,
+        "funds": funds_built,
+        "funds_skipped": funds_skipped,
+        "chart": "serving/chart_data comes from dashboard-build, not this job",
+    }
+
+
+def run_stock_payloads(lake_dir: Path, builders=None) -> int:
+    """Write serving/stock/<T>.json and serving/funds/<T>.json for WATCHLIST_TICKERS.
+
+    Stock documents come from company_ir.run_serve, which attaches deep_dive.
+    Fund documents come from dashboard_build.publish_fund_documents. Chart JSON
+    stays with dashboard-build. Nothing is uploaded, and an empty watchlist
+    returns before any builder import.
+    """
+    blocked = stock_payload_refuse()
+    if blocked:
+        print(blocked, file=sys.stderr)
+        return 1
+    if seed.lake_overlaps_mirror(lake_dir):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
+    tickers = parse_watchlist(os.environ.get("WATCHLIST_TICKERS"))
+    _drop_cloud_credentials()
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    if builders is None:
+        try:
+            builders = load_stock_builders(lake_dir)
+        except Exception as exc:  # noqa: BLE001 - the image is missing the pinned builders
+            print(f"stock-payloads could not load the pinned builders: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+    read_json, serve_stock, publish_funds = builders
+    result = build_stock_payloads(tickers, read_json, serve_stock, publish_funds)
+    for item in result["stock_skipped"]:
+        print(f"stock-payloads skipped {item['ticker']}: {item['reason']}", file=sys.stderr)
+    for item in result["funds_skipped"]:
+        print(f"stock-payloads funds skipped {item['ticker']}: {item['reason']}", file=sys.stderr)
+    print(
+        f"stock-payloads stock={len(result['stock'])} "
+        f"stock_skipped={len(result['stock_skipped'])} "
+        f"funds={len(result['funds'])} "
+        f"funds_skipped={len(result['funds_skipped'])}"
+    )
+    json.dump({"collector": "stock-payloads", "result": result}, sys.stdout, default=str)
+    sys.stdout.write("\n")
+    return 0
+
+
 def install_write_profile() -> None:
     missing = sync_blockers()
     if missing:
@@ -1291,7 +1575,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help"}:
         print(
-            "usage: invdash_collectors.py list|render|job|run|watchlist-check|dashboard-build|ticker-added|sync|seed|ls",
+            "usage: invdash_collectors.py list|render|job|run|watchlist-check|dashboard-build|ticker-added|stock-payloads|sync|seed|ls",
             file=sys.stderr,
         )
         return 2
@@ -1342,6 +1626,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_dashboard_build(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "ticker-added":
         return run_ticker_added(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
+    if command == "stock-payloads":
+        return run_stock_payloads(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "sync":
         dry = "--dry-run" in argv[1:]
         include_json = "--include-serving-json" in argv[1:]
