@@ -31,6 +31,7 @@ docs/local-ports.md           Host, cluster, and dependency ports for local kind
 docs/dash-import.md           make dash-import: copy investor-dashboard serving data into the local stores
 docs/invdash-mirror.md        make invdash-mirror: local read-only mirror of the investor-dashboard lake
 docs/invdash-collectors.md    kind CronJobs that run the investor-dashboard Parquet collectors and sync
+docs/stock-payloads.md        per-stock serving JSON built from the local lake for WATCHLIST_TICKERS
 ```
 
 Section 11 of the architecture copies `apps/web` as zero-build ES modules. The market screens stay that app, synced from investor-dashboard `f6c4c1e` (theme tokens, styles, layout modules, and `safe-storage.js`). `frontend/hybrid.html` is the hybrid operations page and uses the same Industrial Dark tokens (`theme.js`, IBM Plex, `styles.css`).
