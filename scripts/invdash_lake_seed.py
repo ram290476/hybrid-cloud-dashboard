@@ -5,6 +5,13 @@ This is not the PelFi downward mirror (`make invdash-mirror`) and it is not
 the upward sync. It lists and downloads objects under the allowlist into
 LAKE_DIR, using profile invdash-mirror-ro. It never deletes remote objects
 and it never removes local files that the listing does not mention.
+
+Each downloaded file's mtime is the object's S3 LastModified, set with
+os.utime before the partial file is renamed into place. A later seed leaves
+a same-size file in place and only corrects that mtime, and downloads again
+when the size differs. The sync dry run then reports skip for an unchanged
+seeded file, because it treats a local file as an update only when the file
+is newer than LastModified.
 """
 
 from __future__ import annotations
@@ -12,6 +19,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Exact allowlist from services/data-jobs/scripts/sync_parquet_to_lake.py.
@@ -126,8 +134,9 @@ print(json.dumps({
 """
 
 
-def list_keys(s3, bucket: str) -> list[str]:
-    found: list[str] = []
+def list_objects(s3, bucket: str) -> list[dict]:
+    """Allowlisted objects, keeping Size and LastModified from list_objects_v2."""
+    found: list[dict] = []
     paginator = s3.get_paginator("list_objects_v2")
     for prefix in PREFIXES:
         head = prefix if prefix.endswith("/") else prefix + "/"
@@ -138,8 +147,52 @@ def list_keys(s3, bucket: str) -> list[str]:
                     continue
                 if prefix_for(key) != prefix:
                     continue
-                found.append(key)
+                size = item.get("Size")
+                found.append(
+                    {
+                        "key": key,
+                        "Size": None if size is None else int(size),
+                        "LastModified": item.get("LastModified"),
+                    }
+                )
     return found
+
+
+def list_keys(s3, bucket: str) -> list[str]:
+    return [item["key"] for item in list_objects(s3, bucket)]
+
+
+def mtime_epoch(value) -> float | None:
+    """UTC epoch seconds for an S3 LastModified, or None when it is missing."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        when = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return when.timestamp()
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def apply_mtime(path: Path, last_modified) -> None:
+    """Set path's mtime to LastModified. A missing timestamp leaves the file alone."""
+    epoch = mtime_epoch(last_modified)
+    if epoch is None:
+        return
+    os.utime(path, (epoch, epoch), follow_symlinks=False)
 
 
 def mirror_dir(env: dict | None = None) -> Path:
@@ -173,7 +226,12 @@ def mirror_overlap_message() -> str:
 
 
 def seed_lake(lake_dir: Path, bucket: str, s3, sts, mirror=None) -> dict:
-    """Download allowlisted keys into lake_dir. Local-only files stay in place."""
+    """Download allowlisted keys into lake_dir. Local-only files stay in place.
+
+    A file whose size already matches is left in place and its mtime is set to
+    LastModified. A download is written to a partial name, stamped with
+    os.utime, then renamed into place with os.replace.
+    """
     mirror = mirror or _mirror()
     if lake_overlaps_mirror(lake_dir):
         raise SeedError(mirror_overlap_message())
@@ -185,15 +243,21 @@ def seed_lake(lake_dir: Path, bucket: str, s3, sts, mirror=None) -> dict:
         os.chmod(lake_dir, 0o700)
     except OSError:
         pass
-    keys = list_keys(s3, bucket)
+    objects = list_objects(s3, bucket)
     written = 0
-    for key in keys:
+    for item in objects:
+        key = item["key"]
         relative = mirror.safe_relative(key)
         dest = lake_dir / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_file() and item["Size"] is not None and dest.stat().st_size == item["Size"]:
+            apply_mtime(dest, item["LastModified"])
+            written += 1
+            continue
         partial = dest.with_name(dest.name + ".partial")
         try:
             s3.download_file(bucket, key, str(partial))
+            apply_mtime(partial, item["LastModified"])
             os.replace(partial, dest)
         finally:
             if partial.exists():

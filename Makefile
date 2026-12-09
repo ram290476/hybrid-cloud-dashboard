@@ -108,6 +108,18 @@ collect-stock-payloads:
 collect-status:
 	@$(MAKE) collect NAME=status-feed TIMEOUT=600
 
+# Lake-only JSON collectors. Suspended CronJobs; these targets run one Job.
+# They write to the invdash-lake PVC and do not upload. See docs/invdash-collectors.md.
+.PHONY: collect-fund-profile collect-deep-dive-collect collect-q2-company-ir-collect
+collect-fund-profile:
+	@$(MAKE) collect NAME=fund-profile TIMEOUT=120
+
+collect-deep-dive-collect:
+	@$(MAKE) collect NAME=deep-dive-collect TIMEOUT=300
+
+collect-q2-company-ir-collect:
+	@$(MAKE) collect NAME=q2-company-ir-collect TIMEOUT=1800
+
 sync-status:
 	@set -a && . ./scripts/hcd-sync-env.sh && set +a && cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once
 
