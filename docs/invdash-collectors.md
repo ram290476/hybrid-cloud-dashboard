@@ -18,6 +18,7 @@ CronJob (America/New_York)
 
 Collector Job finishes
     -> pending marker in the lake: serving/dashboard-build/_debounce.json
+    -> serving/status.json, one entry per Dash job id (local status feed)
 dashboard-build CronJob (weekday batch)
     -> python /opt/hcd/invdash_collectors.py dashboard-build, publishes only when pending
 ticker-added CronJob (every 10 minutes)
@@ -69,9 +70,10 @@ Times are America/New_York. Kubernetes CronJob `timeZone` is `America/New_York`.
 | sync | | `40 * * * 1-5` | |
 | dashboard-build | DASHBOARD | `45 7,9,11,13,15,17,19,21 * * 1-5` | publishes when a finished collector left it pending |
 | ticker-added | TICKER | `*/10 * * * *` | q1-fundamentals, short-interest, backfill, sec-filings, fund-filings, once per new symbol |
-| fund-profile | FUNDPROFILE | `0 8 * * 1` | marks dashboard-build pending. Active deadline 120s |
-| deep-dive-collect | DEEP | `0 8 * * 1` | marks dashboard-build pending. Active deadline 300s |
-| q2-company-ir-collect | Q2C | `15 7 * * 1-5` | no dashboard mark and no extract. Active deadline 1800s |
+| status-feed | STATUS | on demand (`make collect-status`) | rewrites `serving/status.json` in the local lake |
+| fund-profile | FUNDPROFILE | `0 8 * * 1` | marks dashboard-build pending and updates `serving/status.json`. Active deadline 120s |
+| deep-dive-collect | DEEP | `0 8 * * 1` | marks dashboard-build pending and updates `serving/status.json`. Active deadline 300s |
+| q2-company-ir-collect | Q2C | `15 7 * * 1-5` | no dashboard mark and no extract. Updates `serving/status.json`. Active deadline 1800s |
 
 The sync cadence is not in the investor-dashboard contract. This repo runs it hourly at minute 40 on weekdays, after the :15 and :25 jobs in that hour, plus the manual targets below.
 
@@ -81,7 +83,7 @@ Follow-ups run once, in that order, in the same Job. A follow-up does not schedu
 
 Every CronJob is created with `suspend: true`. While AWS schedules are still on, a local cron would upsert the same yearly partitions. Leave the CronJobs suspended. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
 
-Local runs still do not publish EventBridge `Job Finished` events. The two things those events did on AWS, starting `dashboard-build` and the ticker-added runs, have a kube-native local equivalent. See [Local Job Finished equivalent](#local-job-finished-equivalent). It does not publish anything to AWS and does not open the cutover gate.
+Local runs still do not publish EventBridge `Job Finished` events. The two things those events did on AWS, starting `dashboard-build` and the ticker-added runs, have a kube-native local equivalent. See [Local Job Finished equivalent](#local-job-finished-equivalent). The status feed, which also ran on those events, writes `serving/status.json` in the local lake after each finished collector. Nothing is published to AWS and the cutover gate stays closed.
 
 Cutover order, from the investor-dashboard runbook:
 
@@ -139,11 +141,11 @@ Every `kubectl` call in these targets passes `--context kind-hcd`. The host's cu
 
 `make collect` with no `NAME` exits 1 and prints `usage: make collect NAME=daily-prices`. It does not run `make test`.
 
-`make collect NAME=daily-prices` reads the image from `cronjob/invdash-sync` and starts a Job whose command is `python3 services/data-jobs/scripts/local_collect.py run daily-prices --lake-dir /var/lib/invdash/lake`. After `tilt up` that image is the Tilt tag. After `make deploy` it is `localhost:5001/hcd-data-jobs:dev-<ref>`. The same lookup is what `make collect-seed`, `make collect-sync-dry-run`, and the other `collect-*` job targets use. A missing `NAME` is the only case that stops before talking to the cluster.
+`make collect NAME=daily-prices` reads the image from `cronjob/invdash-sync` and starts a Job whose command is `python3 /opt/hcd/invdash_collectors.py run-one daily-prices`. After `tilt up` that image is the Tilt tag. After `make deploy` it is `localhost:5001/hcd-data-jobs:dev-<ref>`. The same lookup is what `make collect-seed`, `make collect-sync-dry-run`, and the other `collect-*` job targets use. A missing `NAME` is the only case that stops before talking to the cluster. `run-one` writes `serving/status.json` and does not chain follow-ups.
 
-`make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` use that same Job machinery. Their command is `invdash_collectors.py` with the job name, not `local_collect.py run`, because those three are not in the Parquet collector list. They still mount only the lake PVC.
+`make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` use that same Job machinery. Their command is `invdash_collectors.py` with the job name, not `local_collect.py run`, because those three are not in the Parquet collector list. They still mount only the lake PVC. Each one updates `serving/status.json` when it finishes.
 
-`make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run calls `local_collect.py` directly, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The suspended CronJob for the scheduled collectors still uses that wrapper. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
+`make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run uses `run-one`, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The suspended CronJob for the scheduled collectors still uses `run`, which does apply it. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
 
 `make collect-ls` prints a parquet count per allowlisted prefix. A zero count before the first successful collect is expected.
 
@@ -183,6 +185,12 @@ Run it by hand with `make collect-ticker-added`. Patch the list with `make colle
 
 The CronJob `invdash-stock-payloads` is created with `suspend: true` (`15 8 * * 1`, America/New_York). An empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present. This job does not scan the prefs table.
 
+### status feed
+
+On AWS, `status-feed` rebuilds `serving/status.json` from every `Job Finished` detail (`job`, outcome, failed sources, and the handler fields the event copies). Local runs have no event bus. After each collector in `run`, `run-one`, and ticker-added follow-ups, after `dashboard-build` and `stock-payloads`, and after `fund-profile`, `deep-dive-collect`, and `q2-company-ir-collect`, the runner builds that same detail from the `job_finished` log line and the result JSON, then calls `update_feed` on the lake directory. A status-feed error is logged and the collector Job still exits with the collector's code.
+
+The file has one entry per Dash job id. The keys and value types match `app/status_feed.py` at the `INVDASH_REF` pin. `FUNDPROFILE` and `Q2C` are rows in that feed. `DEEP` is not, so a finished deep-dive run still rewrites the file and refreshes `next_run` without adding a row. Job id `STATUS` does not update the file, the same guard as the Lambda. `make collect-status` (the same Job as `make collect NAME=status-feed`) rebuilds the file in place, refreshing `next_run` and leaving entries already recorded. There is no status-feed CronJob. `make lake-publish` copies `serving/status.json` into the local `hcd-serving` emulators when the lake has it. The command does not upload to AWS.
+
 ### fund-profile, deep-dive-collect, and q2-company-ir-collect
 
 These three are the JSON collectors `local_collect.py` lists under `AWS_JSON_JOBS`. The handlers work against a directory when `LAKE_LOCAL_DIR` is set, so the local jobs call them directly instead of `local_collect.py run`. Each CronJob is `suspend: true`. `make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` run one Job from the same manifests. The container mounts PVC `invdash-lake` at `/var/lib/invdash/lake` and sets `LAKE_LOCAL_DIR` to that path before the handler runs. The pod has no AWS credentials, no `invdash-ra-cert`, and no S3 call. Any credentials present in the process are dropped before the import.
@@ -202,6 +210,8 @@ Q2C calls `collect_handler` only. It does not call `extract_handler`. `INVDASH_Q
 A finished `fund-profile` or `deep-dive-collect` marks `dashboard-build` pending. A finished `q2-company-ir-collect` does not.
 
 `raw/company_ir` starts empty on a fresh local lake. The Parquet seed does not download `raw/`. Filling that prefix is the optional raw seed ([#122](https://github.com/ram290476/hybrid-cloud-dashboard/issues/122)). Until then, Q2C writes only the documents it collects into `raw/company_ir/` on the lake PVC. Those files are not uploaded.
+
+A finished run of any of the three also updates `serving/status.json`. `FUNDPROFILE` and `Q2C` get an entry. `DEEP` refreshes the file. A failure to write that file does not fail the Job.
 
 ## Configuration
 
@@ -379,4 +389,4 @@ AWS schedules stay enabled until a later investor-dashboard change sets `disable
 
 ## What stays on AWS
 
-`q2-company-ir-serve` and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. `fund-profile`, `deep-dive-collect`, and `q2-company-ir-collect` have local CronJobs that stay suspended and write only to the lake PVC. They do not upload, and the AWS schedules for those three stay on until a later cutover. `q2-company-ir-extract` stays refused while Dash's `job:Q2C?partial` rule is enabled. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `serving/stock/<T>.json` is still built by `make collect-stock-payloads` from files already on the lake, not by the sync.
+`q2-company-ir-serve` and the AWS `status-feed` Lambda stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. `fund-profile`, `deep-dive-collect`, and `q2-company-ir-collect` have local CronJobs that stay suspended and write only to the lake PVC, including `serving/status.json`. They do not upload, and the AWS schedules for those three stay on until a later cutover. `q2-company-ir-extract` stays refused while Dash's `job:Q2C?partial` rule is enabled. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The local status feed writes `serving/status.json` after each finished collector. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot, including `serving/status.json`, into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `serving/stock/<T>.json` is still built by `make collect-stock-payloads` from files already on the lake, not by the sync.

@@ -51,7 +51,7 @@ Bytes are copied as stored. The script renames keys and does not reshape the JSO
 | --- | --- | --- |
 | `serving/dashboard.json` | `serving/dashboard.json` | required |
 | `serving/chart_data/<T>.json` | `serving/chart/<T>.json` | required, at least one ticker |
-| `serving/status.json` | `serving/status.json` | copied when the file is already in the lake |
+| `serving/status.json` | `serving/status.json` | copied when the local status feed has written it (`make collect` or `make collect-status`) |
 | `serving/stock/<T>.json` | `serving/stock/<T>.json` | copied when the file is already in the lake |
 | `serving/funds/<T>.json` | `serving/funds/<T>.json` | copied when `dashboard-build` wrote it |
 | `serving/_publish.json` | `serving/_publish.json` | written by this command |
@@ -84,7 +84,7 @@ Restart the port forwards, then run `make lake-publish` again. The lake on PV `i
 
 `invdash-dashboard-build` does not write `serving/stock/<T>.json`. Company pages that read `GET /api/v1/stock/<T>` keep the previous object in `hcd-serving`. `make local-seed` only plants TSLA and SPCX. `deep-dive-collect` still runs on AWS, and building those payloads locally is a follow-up.
 
-`serving/status.json` is copied only when the lake already has it. The dashboard build reads that file and does not write it. Data health treats the snapshot as stale or missing when status is old or absent, even after a fresh `serving/dashboard.json` is published. The dashboard page's own stamp comes from `dashboard.json` `generated_at`, and the chart "As of" date comes from the latest `price_history` bar.
+`serving/status.json` is copied when the lake has it. Collectors and `make collect-status` write that file; the dashboard build reads it and does not write it. `make lake-publish` then puts the same object on the local emulators, so data health and the account menu can read job freshness from `hcd-serving`. Data health treats the snapshot as stale or missing when status is old or absent. The dashboard page's own stamp comes from `dashboard.json` `generated_at`, and the chart "As of" date comes from the latest `price_history` bar.
 
 The local user prefs watchlist is unchanged. A chart object for a ticker outside that list is in the stores, and the market page does not select it until the prefs change.
 
