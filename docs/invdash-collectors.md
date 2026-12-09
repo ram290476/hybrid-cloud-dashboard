@@ -260,6 +260,8 @@ make collect-seed
 
 The Job lists and downloads every object under the 23 prefixes into `/var/lib/invdash/lake`. That includes JSON sidecars such as the backfill state file, so a resumed backfill sees its checkpoint. It does not delete remote objects. It does not remove a local file that the listing omits. It does not download `serving/dashboard.json` or `curated/release_calendar`.
 
+Each downloaded file's modification time is that object's LastModified. The time is set on the partial file before the rename into place. A later seed does not download a file whose size already matches; it only corrects that modification time. A different size is downloaded again. After a seed, `make collect-sync-dry-run` reports `update=0` for those unchanged files. A file a local collector wrote afterwards still shows up as create or update.
+
 The profile is `invdash-mirror-ro`, the same read-only profile as `make invdash-mirror`. The seed does not use `invdash-hybrido-parquet-write`. The destination is the lake volume, not `/Users/ram/invdash-mirror`.
 
 `INVDASH_BUCKET` is required. The Job exits non-zero, before any download, when the bucket or the read-only Secret is missing.
