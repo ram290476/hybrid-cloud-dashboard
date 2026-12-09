@@ -7,6 +7,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -108,6 +109,47 @@ class FakeS3:
         raise AssertionError("put_object")
 
     def delete_object(self, **kwargs):
+        raise AssertionError("delete_object")
+
+
+class ListingS3:
+    """Fake list_objects_v2 client. Values are body, size, and LastModified. No network."""
+
+    def __init__(self, objects, fail_keys=()):
+        self.objects = objects
+        self.fail_keys = set(fail_keys)
+        self.downloads = []
+        self.download_paths = []
+        self.deletes = []
+
+    def get_paginator(self, name):
+        assert name == "list_objects_v2"
+        return self
+
+    def paginate(self, Bucket, Prefix, **kwargs):
+        contents = []
+        for key in sorted(self.objects):
+            if not key.startswith(Prefix):
+                continue
+            meta = self.objects[key]
+            contents.append(
+                {
+                    "Key": key,
+                    "Size": meta["size"],
+                    "LastModified": meta["last_modified"],
+                }
+            )
+        yield {"Contents": contents, "IsTruncated": False}
+
+    def download_file(self, bucket, key, filename):
+        self.downloads.append(key)
+        self.download_paths.append(filename)
+        Path(filename).write_bytes(self.objects[key]["body"])
+        if key in self.fail_keys:
+            raise OSError("download stopped")
+
+    def delete_object(self, **kwargs):
+        self.deletes.append(kwargs)
         raise AssertionError("delete_object")
 
 
@@ -395,6 +437,143 @@ def test_seed_downloads_allowlisted_keys_and_leaves_local_extras(tmp_path):
         client.delete_object(Bucket="example-bucket", Key="curated/prices_daily/a.parquet")
     with pytest.raises(PermissionError):
         client.put_object(Bucket="example-bucket", Key="x", Body=b"x")
+
+
+def _sync_would_update(path, last_modified):
+    """Same rule as the pinned sync dry run: newer than LastModified by more than one second."""
+    epoch = last_modified.timestamp() if isinstance(last_modified, datetime) else seed.mtime_epoch(last_modified)
+    return path.stat().st_mtime > epoch + 1
+
+
+def test_seed_sets_mtime_to_last_modified_and_skips_same_size(tmp_path, monkeypatch):
+    same = datetime(2026, 12, 1, 15, 4, 5, tzinfo=timezone.utc)
+    changed = datetime(2026, 11, 2, 8, 0, 0, tzinfo=timezone.utc)
+    fresh = datetime(2026, 10, 3, 1, 2, 3, 250000, tzinfo=timezone.utc)
+    same_key = "curated/prices_daily/ticker=AAA/year=2026/prices.parquet"
+    changed_key = "serving/trend_metrics/a.parquet"
+    fresh_key = "curated/prices_daily/_backfill/state.json"
+    same_body = b"PAR1prices"
+    changed_body = b"PAR1trend-new"
+    fresh_body = b"{}"
+    objects = {
+        same_key: {"body": same_body, "size": len(same_body), "last_modified": same},
+        changed_key: {"body": changed_body, "size": len(changed_body), "last_modified": changed},
+        fresh_key: {"body": fresh_body, "size": len(fresh_body), "last_modified": fresh},
+    }
+    same_path = tmp_path / same_key
+    same_path.parent.mkdir(parents=True)
+    same_path.write_bytes(same_body)
+    os.utime(same_path, (2_000_000_000, 2_000_000_000))
+    changed_path = tmp_path / changed_key
+    changed_path.parent.mkdir(parents=True)
+    changed_path.write_bytes(b"old")
+    extra = tmp_path / "curated" / "prices_daily" / "keep.parquet"
+    extra.write_bytes(b"keep-local")
+    omitted = tmp_path / "curated" / "filings" / "left-behind.parquet"
+    omitted.parent.mkdir(parents=True)
+    omitted.write_bytes(b"stay")
+
+    replaced = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        src_path = Path(src)
+        dest_path = Path(dst)
+        assert src_path.name.endswith(".partial")
+        key = dest_path.relative_to(tmp_path).as_posix()
+        epoch = objects[key]["last_modified"].timestamp()
+        assert src_path.stat().st_mtime == pytest.approx(epoch, abs=1e-6)
+        if dest_path.exists():
+            assert dest_path.read_bytes() != objects[key]["body"]
+        replaced.append(key)
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(seed.os, "replace", spy_replace)
+    client = ListingS3(objects)
+    wrapped = mirror.ReadOnlyS3(client)
+    summary = seed.seed_lake(
+        tmp_path,
+        "example-bucket",
+        wrapped,
+        FakeSTS("arn:aws:iam::000000000000:user/invdash-mirror-ro"),
+        mirror=mirror,
+    )
+    assert summary["files"] == 3
+    assert client.downloads == [fresh_key, changed_key]
+    assert client.deletes == []
+    assert all(path.endswith(".partial") for path in client.download_paths)
+    assert replaced == [fresh_key, changed_key]
+    assert same_path.read_bytes() == same_body
+    assert same_path.stat().st_mtime == pytest.approx(same.timestamp(), abs=1e-6)
+    assert changed_path.read_bytes() == changed_body
+    assert changed_path.stat().st_mtime == pytest.approx(changed.timestamp(), abs=1e-6)
+    fresh_path = tmp_path / fresh_key
+    assert fresh_path.read_bytes() == fresh_body
+    assert fresh_path.stat().st_mtime == pytest.approx(fresh.timestamp(), abs=1e-6)
+    for path, when in ((same_path, same), (changed_path, changed), (fresh_path, fresh)):
+        assert _sync_would_update(path, when) is False
+        assert not path.with_name(path.name + ".partial").exists()
+    assert extra.read_bytes() == b"keep-local"
+    assert omitted.read_bytes() == b"stay"
+
+    listed = {item["key"]: item for item in seed.list_objects(wrapped, "example-bucket")}
+    assert set(listed) == {same_key, changed_key, fresh_key}
+    assert listed[same_key]["Size"] == len(same_body)
+    assert listed[same_key]["LastModified"] == same
+    assert listed[changed_key]["Size"] == len(changed_body)
+    assert listed[fresh_key]["LastModified"] == fresh
+    assert seed.list_keys(wrapped, "example-bucket") == [item["key"] for item in seed.list_objects(wrapped, "example-bucket")]
+
+    client.downloads.clear()
+    again = seed.seed_lake(
+        tmp_path,
+        "example-bucket",
+        wrapped,
+        FakeSTS("arn:aws:iam::000000000000:user/invdash-mirror-ro"),
+        mirror=mirror,
+    )
+    assert again["files"] == 3
+    assert client.downloads == []
+    assert replaced == [fresh_key, changed_key]
+    assert extra.read_bytes() == b"keep-local"
+    assert omitted.read_bytes() == b"stay"
+    assert same_path.stat().st_mtime == pytest.approx(same.timestamp(), abs=1e-6)
+    with pytest.raises(PermissionError):
+        wrapped.delete_object(Bucket="example-bucket", Key=same_key)
+
+
+def test_seed_download_failure_does_not_replace_or_leave_a_partial(tmp_path):
+    key = "curated/prices_daily/a.parquet"
+    when = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    dest = tmp_path / key
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"OLD")
+    client = ListingS3(
+        {key: {"body": b"NEW!", "size": len(b"NEW!"), "last_modified": when}},
+        fail_keys={key},
+    )
+    with pytest.raises(OSError, match="download stopped"):
+        seed.seed_lake(
+            tmp_path,
+            "example-bucket",
+            mirror.ReadOnlyS3(client),
+            FakeSTS("arn:aws:iam::000000000000:user/invdash-mirror-ro"),
+            mirror=mirror,
+        )
+    assert dest.read_bytes() == b"OLD"
+    assert not dest.with_name("a.parquet.partial").exists()
+    assert client.download_paths == [str(dest.with_name("a.parquet.partial"))]
+    assert client.deletes == []
+
+
+def test_mtime_epoch_treats_naive_and_zulu_times_as_utc():
+    naive = datetime(2026, 12, 1, 15, 4, 5)
+    aware = naive.replace(tzinfo=timezone.utc)
+    assert seed.mtime_epoch(naive) == aware.timestamp()
+    assert seed.mtime_epoch("2026-12-01T15:04:05Z") == aware.timestamp()
+    assert seed.mtime_epoch(aware) == aware.timestamp()
+    assert seed.mtime_epoch(None) is None
+    assert seed.mtime_epoch("") is None
 
 
 def test_seed_refuses_root_and_a_bad_key(tmp_path):
