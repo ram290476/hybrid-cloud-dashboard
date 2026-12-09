@@ -172,6 +172,12 @@ def test_missing_inputs_name_the_env_vars():
     assert collectors.missing_inputs("sec-filings", {"SEC_USER_AGENT": "name email@example.com"}) == []
     assert "SEC_USER_AGENT" in collectors.missing_inputs("fund-filings", {})
     assert collectors.missing_inputs("trend-metrics", {}) == []
+    assert collectors.missing_inputs("q2-company-ir-collect", {}) == ["SEC_USER_AGENT"]
+    assert collectors.missing_inputs(
+        "q2-company-ir-collect", {"SEC_USER_AGENT": "name email@example.com"}
+    ) == []
+    assert collectors.missing_inputs("fund-profile", {}) == []
+    assert collectors.missing_inputs("deep-dive-collect", {}) == []
 
 
 def test_prepare_env_drops_scheduler_role_and_empty_watchlist():
@@ -272,14 +278,18 @@ def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
     assert (COLLECTORS_DIR / "pvc.yaml").read_text() == collectors.render_pvc()
     assert (COLLECTORS_DIR / "pv.yaml").read_text() == collectors.render_pv()
     docs = [doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc]
-    assert len(docs) == 18
+    assert len(docs) == 21
     names = {doc["metadata"]["name"] for doc in docs}
     assert "invdash-q2-company-ir-extract" not in names
     assert "invdash-trend-metrics" not in names
     assert "invdash-sync" in names
     assert "invdash-stock-payloads" in names
+    assert "invdash-fund-profile" in names
+    assert "invdash-deep-dive-collect" in names
+    assert "invdash-q2-company-ir-collect" in names
     for doc in docs:
         assert doc["kind"] == "CronJob"
+        assert doc["spec"]["suspend"] is True
         assert doc["spec"]["timeZone"] == "America/New_York"
         assert doc["spec"]["concurrencyPolicy"] == "Forbid"
         rendered = yaml.dump(doc)
@@ -728,6 +738,9 @@ def test_only_the_aws_trigger_jobs_mark_the_dashboard_pending(tmp_path):
     fresh = tmp_path / "fresh"
     assert collectors.mark_dashboard_pending("macro-daily", {}, fresh) is False
     assert collectors.mark_dashboard_pending("q2-company-ir-extract", {}, fresh) is False
+    assert collectors.mark_dashboard_pending("q2-company-ir-collect", {}, fresh) is False
+    assert "q2-company-ir-collect" not in collectors.DASHBOARD_TRIGGERS
+    assert "q2-company-ir-collect" not in collectors.JSON_LAKE_DASHBOARD_TRIGGERS
     assert collectors.mark_dashboard_pending("backfill", {"tickers_completed": 0}, fresh) is False
     assert collectors.mark_dashboard_pending("backfill", {"batches": 3}, fresh) is False
     assert not (fresh / collectors.DASHBOARD_DEBOUNCE_KEY).exists()
@@ -994,6 +1007,9 @@ def test_manual_jobs_exist_for_the_local_stand_ins_and_make_targets_wait_on_them
     assert "collect-dashboard-build:\n\t@$(MAKE) collect NAME=dashboard-build" in makefile
     assert "collect-ticker-added:\n\t@$(MAKE) collect NAME=ticker-added" in makefile
     assert "collect-stock-payloads:\n\t@$(MAKE) collect NAME=stock-payloads" in makefile
+    assert "collect-fund-profile:\n\t@$(MAKE) collect NAME=fund-profile" in makefile
+    assert "collect-deep-dive-collect:\n\t@$(MAKE) collect NAME=deep-dive-collect" in makefile
+    assert "collect-q2-company-ir-collect:\n\t@$(MAKE) collect NAME=q2-company-ir-collect" in makefile
     planned = subprocess.run(["make", "-n", "collect-dashboard-build"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert planned.returncode == 0 and "invdash-collect-job.sh" in planned.stdout
     assert "dashboard-build" in collectors.catalog_text()
@@ -1020,11 +1036,20 @@ def test_watchlist_jobs_are_the_handlers_that_read_the_universe():
         "dashboard-build",
         "ticker-added",
         "stock-payloads",
+        "deep-dive-collect",
+        "q2-company-ir-collect",
     }
     for name in collectors.WATCHLIST_JOBS - set(collectors.LOCAL_JOBS):
         assert name in collectors.BY_NAME
     # These never read user tickers, so an empty watchlist must not stop them.
-    for name in ("macro-daily", "q1-fundamentals", "gov-contracts", "backfill", "q2-company-ir-extract"):
+    for name in (
+        "macro-daily",
+        "q1-fundamentals",
+        "gov-contracts",
+        "backfill",
+        "q2-company-ir-extract",
+        "fund-profile",
+    ):
         assert name not in collectors.WATCHLIST_JOBS
 
 
@@ -1348,3 +1373,206 @@ def test_stock_payloads_stops_before_builders_when_the_lake_is_the_mirror(monkey
     assert collectors.run_stock_payloads(lake) == 1
     assert "PelFi mirror" in capsys.readouterr().err
     assert called == []
+
+
+# ---- lake JSON collectors: fund-profile, deep-dive-collect, q2-company-ir-collect ----
+
+
+def test_json_lake_cronjobs_are_suspended_on_the_aws_schedules():
+    docs = {
+        doc["metadata"]["name"]: doc
+        for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text())
+        if doc
+    }
+    expected = {
+        "invdash-fund-profile": ("0 8 * * 1", 120, "FUNDPROFILE"),
+        "invdash-deep-dive-collect": ("0 8 * * 1", 300, "DEEP"),
+        "invdash-q2-company-ir-collect": ("15 7 * * 1-5", 1800, "Q2C"),
+    }
+    for name, (schedule, deadline, job_id) in expected.items():
+        doc = docs[name]
+        assert doc["kind"] == "CronJob"
+        assert doc["spec"]["suspend"] is True
+        assert doc["spec"]["schedule"] == schedule
+        assert doc["spec"]["timeZone"] == "America/New_York"
+        assert doc["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == deadline
+        assert doc["metadata"]["labels"]["invdash.collector/job-id"] == job_id
+        container = doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
+        assert container["args"] == [name.removeprefix("invdash-")]
+        text = yaml.dump(doc)
+        assert "invdash-ra-cert" not in text
+        assert "invdash-mirror-ro" not in text
+        assert "AWS_ACCESS_KEY_ID" not in text
+        assert "AWS_SECRET_ACCESS_KEY" not in text
+        assert "q2-company-ir-extract" not in text
+        assert "s3://" not in text
+        assert "arn:aws:" not in text
+        claim = doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]["volumes"]
+        lake = next(item for item in claim if item["name"] == "lake")
+        assert lake["persistentVolumeClaim"]["claimName"] == "invdash-lake"
+    config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
+    assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"
+    assert config["data"]["INVDASH_Q2_EXTRACT_ENABLED"] == "false"
+    for name, (_schedule, deadline, _job_id) in expected.items():
+        kind = name.removeprefix("invdash-")
+        job = yaml.safe_load(collectors.render_job(kind))
+        assert job["spec"]["activeDeadlineSeconds"] == deadline
+        assert job["spec"]["template"]["spec"]["containers"][0]["args"] == [kind]
+        assert "command" not in job["spec"]["template"]["spec"]["containers"][0]
+        rendered = yaml.dump(job)
+        assert "invdash-ra-cert" not in rendered
+        assert "local_collect.py" not in rendered
+
+
+def test_q2_collect_event_is_weekly_on_monday_and_schedule_otherwise():
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    monday = datetime(2026, 12, 7, 7, 15, tzinfo=ny)
+    tuesday = datetime(2026, 12, 8, 7, 15, tzinfo=ny)
+    sunday_utc_that_is_still_sunday = datetime(2026, 12, 7, 3, 0, tzinfo=timezone.utc)
+    assert collectors.q2_collect_event(monday) == {"reason": "weekly"}
+    assert collectors.q2_collect_event(tuesday) == {"reason": "schedule"}
+    assert collectors.q2_collect_event(sunday_utc_that_is_still_sunday) == {"reason": "schedule"}
+    assert collectors.json_lake_event("fund-profile", monday) == {}
+    assert collectors.json_lake_event("deep-dive-collect", tuesday) == {}
+    assert collectors.json_lake_event("q2-company-ir-collect", monday) == {"reason": "weekly"}
+    context = collectors.LakeJobContext("q2-company-ir-collect", 1800)
+    assert context.get_remaining_time_in_millis() == 1_800_000
+    assert context.invoked_function_arn == "local"
+    assert "arn:aws:" not in context.invoked_function_arn
+
+
+def _install_json_lake_fakes(monkeypatch, seen, result):
+    fake_collect = types.ModuleType("local_collect")
+
+    def prepare_env(lake):
+        seen["lake"] = lake
+        seen["lake_local_dir"] = os.environ.get("LAKE_LOCAL_DIR")
+
+    fake_collect.prepare_env = prepare_env
+    fake_collect.install_import_path = lambda: seen.setdefault("paths", True)
+
+    def collect_handler(event, context):
+        seen["event"] = event
+        seen["remaining_ms"] = context.get_remaining_time_in_millis()
+        seen["handler"] = "collect"
+        return result
+
+    def extract_handler(event, context):
+        seen["extract"] = (event, context)
+        raise AssertionError("extract must not run")
+
+    company_ir = types.ModuleType("company_ir")
+    company_ir.collect_handler = collect_handler
+    company_ir.extract_handler = extract_handler
+    fund_profile = types.ModuleType("fund_profile")
+    deep_dive = types.ModuleType("deep_dive")
+
+    def fund_handler(event, context):
+        seen["event"] = event
+        seen["remaining_ms"] = context.get_remaining_time_in_millis()
+        seen["handler"] = "fund"
+        return result
+
+    def dive_handler(event, context):
+        seen["event"] = event
+        seen["remaining_ms"] = context.get_remaining_time_in_millis()
+        seen["handler"] = "deep"
+        return result
+
+    fund_profile.handler = fund_handler
+    deep_dive.handler = dive_handler
+    monkeypatch.setitem(sys.modules, "local_collect", fake_collect)
+    monkeypatch.setitem(sys.modules, "company_ir", company_ir)
+    monkeypatch.setitem(sys.modules, "fund_profile", fund_profile)
+    monkeypatch.setitem(sys.modules, "deep_dive", deep_dive)
+
+
+def test_q2_collect_fails_fast_when_sec_user_agent_is_missing(monkeypatch, tmp_path, capsys):
+    seen = {}
+    _install_json_lake_fakes(monkeypatch, seen, {"status": "ok"})
+    monkeypatch.delenv("SEC_USER_AGENT", raising=False)
+    monkeypatch.setenv("WATCHLIST_TICKERS", "TSLA")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    assert collectors.run_json_lake_job("q2-company-ir-collect", tmp_path / "lake") == 1
+    err = capsys.readouterr().err
+    assert err.strip() == collectors.missing_inputs_message(
+        "q2-company-ir-collect", ["SEC_USER_AGENT"]
+    )
+    assert "SEC_USER_AGENT" in err
+    assert seen == {}
+    assert not (tmp_path / "lake").exists()
+
+
+def test_json_lake_jobs_write_through_the_handler_and_mark_only_fund_and_deep_dive(
+    monkeypatch, tmp_path, capsys
+):
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setenv("SEC_USER_AGENT", "example example@example.com")
+    monkeypatch.setenv("WATCHLIST_TICKERS", "TSLA,ARKK")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "y")
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monday = datetime(2026, 12, 7, 7, 15, tzinfo=ZoneInfo("America/New_York"))
+    tuesday = datetime(2026, 12, 8, 7, 15, tzinfo=ZoneInfo("America/New_York"))
+
+    fund_seen = {}
+    _install_json_lake_fakes(monkeypatch, fund_seen, {"status": "ok", "funds": 5})
+    fund_lake = tmp_path / "fund"
+    assert collectors.run_json_lake_job("fund-profile", fund_lake) == 0
+    assert fund_seen["handler"] == "fund"
+    assert fund_seen["event"] == {}
+    assert fund_seen["remaining_ms"] == 120_000
+    assert fund_seen["lake_local_dir"] == str(fund_lake.resolve())
+    assert os.environ.get("LAKE_LOCAL_DIR") == str(fund_lake.resolve())
+    assert "AWS_ACCESS_KEY_ID" not in os.environ
+    assert "AWS_SECRET_ACCESS_KEY" not in os.environ
+    assert "AWS_PROFILE" not in os.environ
+    assert _debounce(fund_lake)["last_trigger"] == "fund-profile"
+    assert _debounce(fund_lake)["pending"] is True
+
+    dive_seen = {}
+    _install_json_lake_fakes(monkeypatch, dive_seen, {"status": "ok", "tickers": 12})
+    dive_lake = tmp_path / "dive"
+    assert collectors.run_json_lake_job("deep-dive-collect", dive_lake) == 0
+    assert dive_seen["event"] == {}
+    assert dive_seen["remaining_ms"] == 300_000
+    assert _debounce(dive_lake)["last_trigger"] == "deep-dive-collect"
+
+    q2_seen = {}
+    _install_json_lake_fakes(monkeypatch, q2_seen, {"status": "partial", "documents": 68})
+    q2_lake = tmp_path / "q2"
+    assert collectors.run_json_lake_job("q2-company-ir-collect", q2_lake, now=monday) == 0
+    assert q2_seen["handler"] == "collect"
+    assert q2_seen["event"] == {"reason": "weekly"}
+    assert q2_seen["remaining_ms"] == 1_800_000
+    assert "extract" not in q2_seen
+    assert not (q2_lake / collectors.DASHBOARD_DEBOUNCE_KEY).exists()
+    err = capsys.readouterr().err
+    assert "job:Q2C?partial" in err
+    assert "INVDASH_Q2_EXTRACT_ENABLED" in err
+    assert "q2-company-ir-extract" in err
+
+    later = {}
+    _install_json_lake_fakes(monkeypatch, later, {"status": "skipped", "reason": "skip"})
+    assert collectors.run_json_lake_job("q2-company-ir-collect", tmp_path / "skip", now=tuesday) == 0
+    assert later["event"] == {"reason": "schedule"}
+    assert "extract" not in later
+    assert not (tmp_path / "skip" / collectors.DASHBOARD_DEBOUNCE_KEY).exists()
+
+
+def test_json_lake_watchlist_jobs_refuse_an_empty_list_even_with_aws_credentials(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("SEC_USER_AGENT", "example example@example.com")
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    seen = {}
+    _install_json_lake_fakes(monkeypatch, seen, {"status": "ok"})
+    assert collectors.run_json_lake_job("deep-dive-collect", tmp_path / "lake") == 1
+    assert "does not read the prefs table" in capsys.readouterr().err
+    assert seen == {}
+    assert collectors.watchlist_block("fund-profile", {}) is None
+    assert collectors.q2_blocked({})
+    assert "job:Q2C?partial" in collectors.q2_blocked({})

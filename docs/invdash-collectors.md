@@ -24,6 +24,14 @@ ticker-added CronJob (every 10 minutes)
     -> compares WATCHLIST_TICKERS with the symbols already handled, runs the five
        ticker-added collectors once per new symbol
 
+fund-profile CronJob (Monday 08:00, suspended)
+    -> fund_profile.handler({}) writes curated/fund_profile and raw/fund_profile on the lake
+deep-dive-collect CronJob (Monday 08:00, suspended)
+    -> deep_dive.handler({}) writes curated/deep_dive on the lake
+q2-company-ir-collect CronJob (weekdays 07:15, suspended)
+    -> company_ir.collect_handler, {"reason": "weekly"} on Monday and {"reason": "schedule"} otherwise
+    -> writes raw/company_ir on the lake and does not run q2-company-ir-extract
+
 seed Job (one shot, read-only profile invdash-mirror-ro)
     -> download the 23 prefixes into the same directory
 
@@ -61,12 +69,15 @@ Times are America/New_York. Kubernetes CronJob `timeZone` is `America/New_York`.
 | sync | | `40 * * * 1-5` | |
 | dashboard-build | DASHBOARD | `45 7,9,11,13,15,17,19,21 * * 1-5` | publishes when a finished collector left it pending |
 | ticker-added | TICKER | `*/10 * * * *` | q1-fundamentals, short-interest, backfill, sec-filings, fund-filings, once per new symbol |
+| fund-profile | FUNDPROFILE | `0 8 * * 1` | marks dashboard-build pending. Active deadline 120s |
+| deep-dive-collect | DEEP | `0 8 * * 1` | marks dashboard-build pending. Active deadline 300s |
+| q2-company-ir-collect | Q2C | `15 7 * * 1-5` | no dashboard mark and no extract. Active deadline 1800s |
 
 The sync cadence is not in the investor-dashboard contract. This repo runs it hourly at minute 40 on weekdays, after the :15 and :25 jobs in that hour, plus the manual targets below.
 
 Follow-ups run once, in that order, in the same Job. A follow-up does not schedule its own follow-ups, so daily-prices runs release-day and then trend-metrics a single time. If release-day fails, trend-metrics still runs, and the Job exits non-zero.
 
-`trend-metrics` and `q2-company-ir-extract` have no CronJob. Q2C stays on AWS. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while the AWS `job:Q2C?partial` rule still starts extract on Lambda. Both sides would write `curated/company_metrics/` otherwise.
+`trend-metrics` and `q2-company-ir-extract` have no CronJob. `q2-company-ir-collect` has a suspended CronJob that only collects into the local lake. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while Dash's `job:Q2C?partial` rule still starts extract on Lambda. That rule matches a collect outcome of success or partial. A local Q2C run does not start extract in either case. Both sides would write `curated/company_metrics/` otherwise. Handle that AWS rule before extract is enabled here.
 
 Every CronJob is created with `suspend: true`. While AWS schedules are still on, a local cron would upsert the same yearly partitions. Leave the CronJobs suspended. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
 
@@ -130,6 +141,8 @@ Every `kubectl` call in these targets passes `--context kind-hcd`. The host's cu
 
 `make collect NAME=daily-prices` reads the image from `cronjob/invdash-sync` and starts a Job whose command is `python3 services/data-jobs/scripts/local_collect.py run daily-prices --lake-dir /var/lib/invdash/lake`. After `tilt up` that image is the Tilt tag. After `make deploy` it is `localhost:5001/hcd-data-jobs:dev-<ref>`. The same lookup is what `make collect-seed`, `make collect-sync-dry-run`, and the other `collect-*` job targets use. A missing `NAME` is the only case that stops before talking to the cluster.
 
+`make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` use that same Job machinery. Their command is `invdash_collectors.py` with the job name, not `local_collect.py run`, because those three are not in the Parquet collector list. They still mount only the lake PVC.
+
 `make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run calls `local_collect.py` directly, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The suspended CronJob for the scheduled collectors still uses that wrapper. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
 
 `make collect-ls` prints a parquet count per allowlisted prefix. A zero count before the first successful collect is expected.
@@ -140,7 +153,7 @@ On AWS, EventBridge starts `dashboard-build` after a list of jobs finish and sta
 
 ### dashboard-build
 
-AWS rules send `Job Finished` events to `dashboard-build` for D4, TREND, Q1, SHORT, OPTIONS, RECONCILE, H1, H2, H3, D5, M1, SEC, FUND, and BACKFILL when it completed a ticker. The handler does not build for each event. Inside its two-hour window an event only marks the dashboard pending in `serving/dashboard-build/_debounce.json`, and the weekday schedule publishes when that marker is set.
+AWS rules send `Job Finished` events to `dashboard-build` for D4, TREND, Q1, SHORT, OPTIONS, RECONCILE, H1, H2, H3, D5, M1, SEC, FUND, FUNDPROFILE, and BACKFILL when it completed a ticker. The handler does not build for each event. Inside its two-hour window an event only marks the dashboard pending in `serving/dashboard-build/_debounce.json`, and the weekday schedule publishes when that marker is set. A finished local `fund-profile` or `deep-dive-collect` marks that same file. `q2-company-ir-collect` does not. On AWS, `job:DEEP?partial` starts `q2-company-ir-serve` and `job:Q2C?partial` starts extract. Neither of those follow-ups runs on this cluster.
 
 Locally:
 
@@ -169,6 +182,26 @@ Run it by hand with `make collect-ticker-added`. Patch the list with `make colle
 `make collect-stock-payloads` builds per-stock serving JSON on the lake for every `WATCHLIST_TICKERS` symbol. It calls the pinned investor-dashboard builders (`company_ir.run_serve`, which attaches `deep_dive`, and `dashboard_build.publish_fund_documents`). It does not collect from the network and it does not upload. Chart files stay with `make collect-dashboard-build`. The run order, the lake prefixes, and the still-open publisher from #114 are in [stock-payloads.md](stock-payloads.md).
 
 The CronJob `invdash-stock-payloads` is created with `suspend: true` (`15 8 * * 1`, America/New_York). An empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present. This job does not scan the prefs table.
+
+### fund-profile, deep-dive-collect, and q2-company-ir-collect
+
+These three are the JSON collectors `local_collect.py` lists under `AWS_JSON_JOBS`. The handlers work against a directory when `LAKE_LOCAL_DIR` is set, so the local jobs call them directly instead of `local_collect.py run`. Each CronJob is `suspend: true`. `make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` run one Job from the same manifests. The container mounts PVC `invdash-lake` at `/var/lib/invdash/lake` and sets `LAKE_LOCAL_DIR` to that path before the handler runs. The pod has no AWS credentials, no `invdash-ra-cert`, and no S3 call. Any credentials present in the process are dropped before the import.
+
+| Job | Schedule (America/New_York) | Handler | Active deadline |
+| --- | --- | --- | --- |
+| `invdash-fund-profile` | `0 8 * * 1` | `fund_profile.handler({})` | 120s |
+| `invdash-deep-dive-collect` | `0 8 * * 1` | `deep_dive.handler({})` | 300s |
+| `invdash-q2-company-ir-collect` | `15 7 * * 1-5` | `company_ir.collect_handler` | 1800s |
+
+The stub context `get_remaining_time_in_millis()` returns that deadline in milliseconds. Q2C turns it into the crawl deadline by subtracting 20 seconds. On Monday the Q2C event is `{"reason": "weekly"}`. On every other day it is `{"reason": "schedule"}`, so an earnings window can still collect and a plain weekday does not force a weekly crawl. An empty event returns `skipped` except on Monday or inside an earnings window.
+
+Q2C calls `collect_handler` only. It does not call `extract_handler`. `INVDASH_Q2_EXTRACT_ENABLED` stays `false`. When the collect status is `ok` or `partial`, the log says Dash's `job:Q2C?partial` rule must be handled before extract is enabled. That rule starts extract on AWS for success and partial. A failed or skipped collect does not.
+
+`SEC_USER_AGENT` is required for `q2-company-ir-collect`. A missing value exits 1 with the same missing-inputs message as `sec-filings`, before the handler is imported. `fund-profile` and `deep-dive-collect` do not need it. `deep-dive-collect` and `q2-company-ir-collect` read the watchlist and refuse an empty `WATCHLIST_TICKERS` even when AWS credentials are present, because they do not scan the prefs table. `fund-profile` reads `curated/fund_universe/fund_map.json` from the lake and does not read the watchlist.
+
+A finished `fund-profile` or `deep-dive-collect` marks `dashboard-build` pending. A finished `q2-company-ir-collect` does not.
+
+`raw/company_ir` starts empty on a fresh local lake. The Parquet seed does not download `raw/`. Filling that prefix is the optional raw seed ([#122](https://github.com/ram290476/hybrid-cloud-dashboard/issues/122)). Until then, Q2C writes only the documents it collects into `raw/company_ir/` on the lake PVC. Those files are not uploaded.
 
 ## Configuration
 
@@ -205,7 +238,7 @@ make collect-secrets                                          # patches ConfigMa
 
 `make collect-secrets` prints `configmap invdash-collector-config key: WATCHLIST_TICKERS` and never the symbols. It warns on stderr, and still creates the Secrets, when `WATCHLIST_TICKERS` is not set.
 
-Jobs that read the watchlist are `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `options-daily`, `price-reconcile`, `release-day`, `sec-filings`, `short-interest`, `fund-filings`, `trend-metrics`, `dashboard-build`, `ticker-added`, and `stock-payloads`. `macro-daily`, `q1-fundamentals`, `gov-contracts`, `backfill`, and `q2-company-ir-extract` do not. `stock-payloads` is stricter than the others: an empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present, and it never scans the prefs table.
+Jobs that read the watchlist are `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `options-daily`, `price-reconcile`, `release-day`, `sec-filings`, `short-interest`, `fund-filings`, `trend-metrics`, `dashboard-build`, `ticker-added`, `stock-payloads`, `deep-dive-collect`, and `q2-company-ir-collect`. `macro-daily`, `q1-fundamentals`, `gov-contracts`, `backfill`, `q2-company-ir-extract`, and `fund-profile` do not. `stock-payloads`, `deep-dive-collect`, and `q2-company-ir-collect` are stricter than the others: an empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present, and they never scan the prefs table.
 
 An empty `WATCHLIST_TICKERS` with no prefs access is an error for those jobs, not a silent fallback. Each one exits 1 before it starts any collector and prints:
 
@@ -217,7 +250,7 @@ invdash collect daily-prices needs a watchlist. WATCHLIST_TICKERS is empty and t
 - `make collect NAME=<job>` reads `WATCHLIST_TICKERS` from the ConfigMap and runs the same check on your Mac before it creates the Job, so a bad run never reaches the cluster. It ignores your Mac's own AWS credentials, because the Job pod has none.
 - Prefs access means AWS credentials are present in the process (`AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, a web identity token file, or container credentials). With them, an empty value is dropped before the collector runs and the handler scans the prefs table, as it does on Lambda. The manifests in this repo set none of those, so on this cluster the watchlist is always required.
 
-Provider keys use `API_KEY_<NAME>` with hyphens turned into underscores: `API_KEY_ALPACA_KEY_ID`, `API_KEY_ALPACA_SECRET_KEY`, `API_KEY_FINNHUB`, `API_KEY_ALPHA_VANTAGE`, `API_KEY_MASSIVE`, `API_KEY_API_DATA_GOV`, `API_KEY_SAM_GOV`, `API_KEY_FRED`, `API_KEY_FINRA_CLIENT_ID`, `API_KEY_FINRA_CLIENT_SECRET`, `API_KEY_BLS`, `API_KEY_BEA`, `API_KEY_CENSUS`. `SEC_USER_AGENT` is required for `sec-filings`, `fund-filings`, and `q2-company-ir-extract`. Use a contact string the SEC accepts, for example a product name and an email address.
+Provider keys use `API_KEY_<NAME>` with hyphens turned into underscores: `API_KEY_ALPACA_KEY_ID`, `API_KEY_ALPACA_SECRET_KEY`, `API_KEY_FINNHUB`, `API_KEY_ALPHA_VANTAGE`, `API_KEY_MASSIVE`, `API_KEY_API_DATA_GOV`, `API_KEY_SAM_GOV`, `API_KEY_FRED`, `API_KEY_FINRA_CLIENT_ID`, `API_KEY_FINRA_CLIENT_SECRET`, `API_KEY_BLS`, `API_KEY_BEA`, `API_KEY_CENSUS`. `SEC_USER_AGENT` is required for `sec-filings`, `fund-filings`, `q2-company-ir-extract`, and `q2-company-ir-collect`. Use a contact string the SEC accepts, for example a product name and an email address.
 
 Those values, the bucket name, and the Roles Anywhere ARNs are Secrets created on the Mac. The repo has `deploy/collectors/secret.example.yaml` and `deploy/collectors/collectors.env.example` with `REPLACE_ME` and blank lines. Kustomize does not apply the example.
 
@@ -344,4 +377,4 @@ AWS schedules stay enabled until a later investor-dashboard change sets `disable
 
 ## What stays on AWS
 
-`q2-company-ir-collect`, `q2-company-ir-serve`, `deep-dive-collect`, `fund-profile`, `dashboard-build`, and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `deep-dive-collect` still does not run here, so `serving/stock/<T>.json` is not part of that copy unless the file is already in the lake.
+`q2-company-ir-serve` and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. `fund-profile`, `deep-dive-collect`, and `q2-company-ir-collect` have local CronJobs that stay suspended and write only to the lake PVC. They do not upload, and the AWS schedules for those three stay on until a later cutover. `q2-company-ir-extract` stays refused while Dash's `job:Q2C?partial` rule is enabled. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `serving/stock/<T>.json` is still built by `make collect-stock-payloads` from files already on the lake, not by the sync.
