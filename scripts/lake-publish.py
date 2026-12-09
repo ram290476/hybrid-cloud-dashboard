@@ -4,7 +4,8 @@
 Reads LAKE_DIR (default /var/lib/invdash/lake), the hostPath behind PV
 invdash-lake. Writes hcd-serving on fake-gcs, SeaweedFS, and Azurite the same
 way dash-import does. chart_data JSON is stored at the chart/ keys the
-backends serve. The script refuses AWS, GCS, and Azure endpoints and does not
+backends serve. serving/status.json is copied when the local status feed has
+written it. The script refuses AWS, GCS, and Azure endpoints and does not
 read cloud credentials.
 """
 

@@ -23,6 +23,7 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 import invdash_lake_seed as seed  # noqa: E402
+import local_status_feed  # noqa: E402
 
 INVDASH_REF = "bc235075f00691979e77e5c077d8a0d4be153e8f"
 INVDASH_REPO = "https://github.com/ram290476/investor-dashboard"
@@ -175,6 +176,42 @@ WATCHLIST_SEEN_KEY = "_hybrido/watchlist-seen.json"
 STOCK_PAYLOADS_JOB = "stock-payloads"
 STOCK_PAYLOADS_SCHEDULE = "15 8 * * 1"
 LOCAL_JOBS = ("dashboard-build", "ticker-added", STOCK_PAYLOADS_JOB)
+# On-demand rebuild of serving/status.json. AWS status-feed has no cron, so
+# this is a manual Job only (make collect-status). It is not a CronJob.
+STATUS_FEED_JOB = "status-feed"
+STATUS_JOB_ID = "STATUS"
+# Job ids for local stand-ins. DASHBOARD and STOCK are not rows in the feed;
+# update_feed still refreshes next_run. STATUS is refused by the handler guard.
+LOCAL_JOB_IDS = {
+    "dashboard-build": "DASHBOARD",
+    "ticker-added": "TICKER",
+    STOCK_PAYLOADS_JOB: "STOCK",
+    STATUS_FEED_JOB: STATUS_JOB_ID,
+}
+# Keys a handler return value may add to the Job Finished detail. Same list
+# observability._finished_detail copies at the INVDASH_REF pin. rows_stored
+# is published as rows_written.
+FINISHED_DETAIL_FIELDS = (
+    "batches",
+    "rows_written",
+    "mode",
+    "dropped",
+    "over_cap",
+    "status",
+    "reason",
+    "collected",
+    "documents",
+    "skipped",
+    "tickers",
+    "manifests",
+    "extracted",
+    "mismatches",
+    "served",
+    "run_status",
+    "filing",
+    "tickers_completed",
+    "summary",
+)
 
 # Jobs whose handlers read the watchlist (universe.collection_universe or
 # watchlist_universe over user_ticker_union). macro-daily, q1-fundamentals,
@@ -604,14 +641,16 @@ def _resources_yaml(mode: str) -> str:
 
 
 def collect_command(name: str) -> list[str]:
-    """One collector, with no follow-up chain. The image WORKDIR is the investor-dashboard root."""
+    """One collector plus a status-feed update, with no follow-up chain.
+
+    Replaces the image entrypoint. The CronJob uses `run`, which chains
+    follow-ups. `run-one` does not apply the q2-company-ir-extract refusal.
+    """
     return [
         "python3",
-        "services/data-jobs/scripts/local_collect.py",
-        "run",
+        "/opt/hcd/invdash_collectors.py",
+        "run-one",
         name,
-        "--lake-dir",
-        LAKE_MOUNT,
     ]
 
 
@@ -817,7 +856,8 @@ def render_workloads() -> str:
 
 
 def manual_job_name(kind: str) -> str:
-    if kind not in BY_NAME and kind not in {"sync", "sync-dry-run", "sync-serving-json", "seed", "ls", *LOCAL_JOBS}:
+    allowed = {"sync", "sync-dry-run", "sync-serving-json", "seed", "ls", *LOCAL_JOBS, STATUS_FEED_JOB}
+    if kind not in BY_NAME and kind not in allowed:
         raise SystemExit(f"unknown job {kind}")
     return f"invdash-manual-{kind}"
 
@@ -826,7 +866,8 @@ def render_job(kind: str, image: str | None = None) -> str:
     """One-shot Job for make collect / collect-seed / collect-sync.
 
     image is the reference already loaded in the cluster. Collectors run
-    local_collect.py directly. Seed, sync, and ls keep the image entrypoint.
+    run-one, which updates the local status feed and does not chain follow-ups.
+    Seed, sync, and ls keep the image entrypoint.
     """
     name = manual_job_name(kind)
     command = None
@@ -838,6 +879,8 @@ def render_job(kind: str, image: str | None = None) -> str:
         label = kind
     elif kind in LOCAL_JOBS:
         mode, args, deadline, label = "collect", [kind], 21600 if kind == "ticker-added" else 3600, kind
+    elif kind == STATUS_FEED_JOB:
+        mode, args, deadline, label = "collect", [STATUS_FEED_JOB], 600, STATUS_FEED_JOB
     elif kind == "sync":
         mode, args, deadline, label = "sync", ["sync"], 7200, "sync"
     elif kind == "sync-dry-run":
@@ -972,9 +1015,125 @@ def catalog_text() -> str:
         f"stock-payloads\tSTOCK\t{STOCK_PAYLOADS_SCHEDULE} {TIMEZONE}\t"
         "serving/stock and serving/funds from the lake\tkeys=-"
     )
+    rows.append(f"status-feed\t{STATUS_JOB_ID}\ton demand via make collect-status\tfollow=-\tkeys=-")
     rows.append(f"prefixes\t{len(seed.PREFIXES)}")
     rows.append(f"image-ref\t{INVDASH_REF}")
     return "\n".join(rows) + "\n"
+
+
+def last_job_finished(text: str) -> dict | None:
+    """Last job_finished log record in collector stdout or stderr."""
+    found = None
+    for line in text.splitlines():
+        raw = line.strip()
+        if not raw.startswith("{"):
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("message") == "job_finished":
+            found = payload
+    return found
+
+
+def job_finished_detail(
+    name: str,
+    code: int,
+    stdout: str,
+    stderr: str,
+    result,
+    job_id: str | None = None,
+) -> dict | None:
+    """Detail the AWS Job Finished event would carry, from the log and the result."""
+    log = last_job_finished(f"{stdout or ''}\n{stderr or ''}")
+    spec = BY_NAME.get(name)
+    job = job_id or (log or {}).get("job") or (spec.job_id if spec else None) or LOCAL_JOB_IDS.get(name)
+    if not job:
+        return None
+    detail: dict = {"job": str(job)}
+    if isinstance(log, dict):
+        if log.get("run_id"):
+            detail["run_id"] = log["run_id"]
+        if log.get("outcome"):
+            detail["outcome"] = log["outcome"]
+        if log.get("sources") is not None:
+            detail["sources"] = log["sources"]
+        if log.get("failed_sources") is not None:
+            detail["failed_sources"] = log["failed_sources"]
+        if isinstance(log.get("failed_source_ids"), list):
+            detail["failed_source_ids"] = list(log["failed_source_ids"])
+    if "outcome" not in detail:
+        detail["outcome"] = "failure" if code else "success"
+    if isinstance(result, dict):
+        for key in FINISHED_DETAIL_FIELDS:
+            if result.get(key) is not None:
+                detail[key] = result[key]
+        if "rows_written" not in detail and result.get("rows_stored") is not None:
+            detail["rows_written"] = result["rows_stored"]
+    if detail.get("outcome") == "skipped" and detail.get("status") is None:
+        detail["status"] = "skipped"
+    return detail
+
+
+def status_module():
+    """Pinned status_feed when the image has it, otherwise the local port.
+
+    The pinned module is the output format at INVDASH_REF. Import failures
+    stay on the local port so a collector can still write the file.
+    """
+    app = REPO_ROOT / "services" / "data-jobs" / "src" / "app"
+    if app.is_dir():
+        entry = str(app)
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+        try:
+            import status_feed as pinned  # type: ignore[import-not-found]
+
+            if callable(getattr(pinned, "update_feed", None)) and getattr(pinned, "JOBS", None):
+                return pinned
+        except Exception:
+            pass
+    return local_status_feed
+
+
+def publish_status(lake_dir: Path, detail: dict | None) -> dict | None:
+    """Write serving/status.json. Job id STATUS is ignored, same as the Lambda.
+
+    Returns the feed, or None when the event is the status feed itself.
+    The filesystem client never opens an AWS connection.
+    """
+    detail = dict(detail or {})
+    if detail.get("job") == STATUS_JOB_ID:
+        return None
+    module = status_module()
+    client = local_status_feed.FilesystemLake(lake_dir)
+    return module.update_feed(client, local_status_feed.LOCAL_BUCKET, detail)
+
+
+def record_job_status(
+    name: str,
+    code: int,
+    stdout: str,
+    stderr: str,
+    result,
+    lake_dir: Path,
+    job_id: str | None = None,
+) -> bool:
+    """Update the local feed. A failure here never fails the collector Job."""
+    try:
+        detail = job_finished_detail(name, code, stdout, stderr, result, job_id=job_id)
+        if detail is None:
+            return False
+        feed = publish_status(lake_dir, detail)
+        if feed is None:
+            print(f"status feed skipped {detail.get('job')}", file=sys.stderr)
+            return False
+        print(f"status feed updated {detail.get('job')}", file=sys.stderr)
+        return True
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not fail the Job
+        print(f"status feed was not updated after {name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
 
 
 def run_local_collect(
@@ -1001,21 +1160,34 @@ def run_local_collect(
     sys.stdout.write(proc.stdout)
     sys.stderr.write(proc.stderr)
     if proc.returncode != 0:
+        failed_result = None
+        try:
+            payload = parse_collect_result(proc.stdout)
+            raw = payload.get("result")
+            if isinstance(raw, dict):
+                failed_result = raw
+        except RuntimeError:
+            pass
+        record_job_status(name, proc.returncode or 1, proc.stdout, proc.stderr, failed_result, lake_dir)
         return proc.returncode or 1, None
     try:
         payload = parse_collect_result(proc.stdout)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
+        record_job_status(name, 1, proc.stdout, proc.stderr, None, lake_dir)
         return 1, None
     result = payload.get("result")
-    return 0, result if isinstance(result, dict) else {"result": result}
+    parsed = result if isinstance(result, dict) else {"result": result}
+    record_job_status(name, 0, proc.stdout, proc.stderr, parsed, lake_dir)
+    return 0, parsed
 
 
-def run_chain(name: str, lake_dir: Path) -> int:
+def _collector_ready(name: str, lake_dir: Path, *, refuse_q2: bool) -> int:
+    """Shared preflight for `run` and `run-one`. 0 means the collector may start."""
     if name not in BY_NAME:
         print(f"unknown collector {name}; try: invdash_collectors.py list", file=sys.stderr)
         return 2
-    if name == "q2-company-ir-extract":
+    if refuse_q2 and name == "q2-company-ir-extract":
         blocked = q2_blocked()
         if blocked:
             print(blocked, file=sys.stderr)
@@ -1036,6 +1208,27 @@ def run_chain(name: str, lake_dir: Path) -> int:
         os.chmod(lake_dir, 0o700)
     except OSError:
         pass
+    return 0
+
+
+def run_one(name: str, lake_dir: Path) -> int:
+    """One collector and its status-feed update. No follow-up chain.
+
+    A hand run of q2-company-ir-extract stays allowed. The CronJob path
+    (`run`) still refuses it while INVDASH_Q2_EXTRACT_ENABLED is not true.
+    """
+    ready = _collector_ready(name, lake_dir, refuse_q2=False)
+    if ready:
+        return ready
+    env = prepare_collect_env()
+    code, _result = run_local_collect(name, lake_dir, env)
+    return code
+
+
+def run_chain(name: str, lake_dir: Path) -> int:
+    ready = _collector_ready(name, lake_dir, refuse_q2=True)
+    if ready:
+        return ready
     env = prepare_collect_env()
     code, result = run_local_collect(name, lake_dir, env)
     if code != 0:
@@ -1156,7 +1349,17 @@ def run_dashboard_build(lake_dir: Path) -> int:
         raise
     except Exception as exc:  # noqa: BLE001 - report and fail the Job
         print(f"dashboard-build failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        record_job_status("dashboard-build", 1, "", "", None, lake_dir, job_id="DASHBOARD")
         return 1
+    record_job_status(
+        "dashboard-build",
+        0,
+        "",
+        "",
+        result if isinstance(result, dict) else None,
+        lake_dir,
+        job_id="DASHBOARD",
+    )
     json.dump({"collector": "dashboard-build", "result": result}, sys.stdout, default=str)
     sys.stdout.write("\n")
     return 0
@@ -1482,6 +1685,7 @@ def run_stock_payloads(lake_dir: Path, builders=None) -> int:
         f"funds={len(result['funds'])} "
         f"funds_skipped={len(result['funds_skipped'])}"
     )
+    record_job_status("stock-payloads", 0, "", "", result, lake_dir, job_id="STOCK")
     json.dump({"collector": "stock-payloads", "result": result}, sys.stdout, default=str)
     sys.stdout.write("\n")
     return 0
@@ -1542,6 +1746,28 @@ def publish_sync_env() -> None:
         os.environ["HYBRIDO_MIRROR_DIR"] = str(seed.mirror_dir())
 
 
+def run_status_feed(lake_dir: Path) -> int:
+    """Rebuild serving/status.json on demand. Does not send job id STATUS."""
+    if seed.lake_overlaps_mirror(lake_dir):
+        print(seed.mirror_overlap_message(), file=sys.stderr)
+        return 1
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lake_dir, 0o700)
+    except OSError:
+        pass
+    try:
+        feed = publish_status(lake_dir, {})
+    except Exception as exc:  # noqa: BLE001 - the dedicated Job should surface a failed rebuild
+        print(f"status feed was not updated: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(feed, dict) or not isinstance(feed.get("jobs"), list):
+        print("status feed was not updated", file=sys.stderr)
+        return 1
+    print(f"serving/status.json jobs={len(feed['jobs'])}")
+    return 0
+
+
 def run_sync(dry_run: bool, include_serving_json: bool = False) -> int:
     publish_sync_env()
     if not dry_run and not cutover_open():
@@ -1575,7 +1801,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help"}:
         print(
-            "usage: invdash_collectors.py list|render|job|run|watchlist-check|dashboard-build|ticker-added|stock-payloads|sync|seed|ls",
+            "usage: invdash_collectors.py list|render|job|run|run-one|status-feed|watchlist-check|dashboard-build|ticker-added|stock-payloads|sync|seed|ls",
             file=sys.stderr,
         )
         return 2
@@ -1612,6 +1838,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
         return run_chain(argv[1], lake)
+    if command == "run-one":
+        if len(argv) != 2:
+            print("usage: invdash_collectors.py run-one <name>", file=sys.stderr)
+            return 2
+        lake = Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT)
+        return run_one(argv[1], lake)
+    if command == "status-feed":
+        if len(argv) != 1:
+            print("usage: invdash_collectors.py status-feed", file=sys.stderr)
+            return 2
+        return run_status_feed(Path(os.environ.get("LAKE_DIR") or LAKE_MOUNT))
     if command == "watchlist-check":
         # Preflight for make collect. WATCHLIST_TICKERS comes from the ConfigMap.
         if len(argv) != 2:

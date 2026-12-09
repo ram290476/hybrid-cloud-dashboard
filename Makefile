@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import lake-publish invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-dashboard-build collect-ticker-added collect-secrets collect-render
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import lake-publish invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-dashboard-build collect-ticker-added collect-stock-payloads collect-status collect-secrets collect-render
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -13,7 +13,7 @@ test-go:
 	cd sync && go test ./...
 
 test-python:
-	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_lake_publish.py scripts/test_invdash_mirror.py scripts/test_invdash_collectors.py -q
+	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_lake_publish.py scripts/test_invdash_mirror.py scripts/test_invdash_collectors.py scripts/test_local_status_feed.py -q
 
 test-dotnet:
 	$(DOTNET) test backends/dotnet-azure/tests/DashboardApi.Tests/DashboardApi.Tests.csproj --nologo
@@ -102,6 +102,11 @@ collect-ticker-added:
 .PHONY: collect-stock-payloads
 collect-stock-payloads:
 	@$(MAKE) collect NAME=stock-payloads TIMEOUT=3600
+
+# Rebuild serving/status.json in the local lake. No CronJob: AWS status-feed
+# has no schedule. The Job does not upload and does not open the cutover gate.
+collect-status:
+	@$(MAKE) collect NAME=status-feed TIMEOUT=600
 
 sync-status:
 	@set -a && . ./scripts/hcd-sync-env.sh && set +a && cd sync && HCD_SYNC_ONCE=1 go run ./cmd/hcd-sync -once

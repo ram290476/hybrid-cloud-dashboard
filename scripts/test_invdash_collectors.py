@@ -320,11 +320,9 @@ def test_manual_jobs_split_read_and_write_credentials():
     container = daily["spec"]["template"]["spec"]["containers"][0]
     assert container["command"] == [
         "python3",
-        "services/data-jobs/scripts/local_collect.py",
-        "run",
+        "/opt/hcd/invdash_collectors.py",
+        "run-one",
         "daily-prices",
-        "--lake-dir",
-        "/var/lib/invdash/lake",
     ]
     assert "args" not in container
     seed_job = yaml.safe_load(collectors.render_job("seed"))
@@ -1348,3 +1346,186 @@ def test_stock_payloads_stops_before_builders_when_the_lake_is_the_mirror(monkey
     assert collectors.run_stock_payloads(lake) == 1
     assert "PelFi mirror" in capsys.readouterr().err
     assert called == []
+
+
+def _finished_stdout(name: str, job: str, result: dict, *, outcome: str = "success", failed: int = 0, failed_ids=None, code: int = 0):
+    log = {
+        "level": "INFO",
+        "message": "job_finished",
+        "job": job,
+        "run_id": f"{job}-local",
+        "outcome": outcome,
+        "sources": 2,
+        "failed_sources": failed,
+        "failed_source_ids": list(failed_ids or []),
+        "event": "job_run",
+    }
+    done = {"collector": name, "result": result}
+    stdout = json.dumps(log) + "\n" + json.dumps(done) + "\n"
+    return types.SimpleNamespace(returncode=code, stdout=stdout, stderr="")
+
+
+def test_run_local_collect_writes_status_from_the_job_finished_log(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        collectors.subprocess,
+        "run",
+        lambda argv, **kwargs: _finished_stdout(
+            "hourly-prices",
+            "H1",
+            {"rows_stored": 4, "summary": {"tickers_processed": 2, "new_filings": 0, "failures": 1, "no_sec_filer": 0}},
+            failed=1,
+            failed_ids=["DS-02"],
+        ),
+    )
+    code, result = collectors.run_local_collect("hourly-prices", tmp_path, {})
+    assert code == 0 and result["rows_stored"] == 4
+    feed = json.loads((tmp_path / "serving" / "status.json").read_text())
+    by_job = {row["job"]: row for row in feed["jobs"]}
+    assert set(by_job) == set(collectors.local_status_feed.JOBS)
+    assert "STATUS" not in by_job
+    assert by_job["H1"]["status"] == "partial"
+    assert by_job["H1"]["failed_sources"] == 1
+    assert by_job["H1"]["failed_source_ids"] == ["DS-02"]
+    assert by_job["H1"]["last_outcome"] == "success"
+    assert isinstance(by_job["H1"]["last_run"], str)
+    assert by_job["H2"]["status"] == "never_run"
+    assert by_job["H1"]["summary"]["tickers_processed"] == 2
+    assert by_job["H1"]["summary"]["failures"] == 1
+
+
+def test_a_failed_collector_still_updates_status_and_skips_follow_ups(monkeypatch, chain_env):
+    def fake_run(argv, **kwargs):
+        name = argv[argv.index("run") + 1]
+        if name == "daily-prices":
+            return _finished_stdout("daily-prices", "D4", {}, outcome="failure", code=1)
+        raise AssertionError(name)
+
+    monkeypatch.setattr(collectors.subprocess, "run", fake_run)
+    assert collectors.run_chain("daily-prices", chain_env) == 1
+    feed = json.loads((chain_env / "serving" / "status.json").read_text())
+    by_job = {row["job"]: row for row in feed["jobs"]}
+    assert by_job["D4"]["status"] == "failed"
+    assert by_job["M1"]["status"] == "never_run"
+    assert by_job["TREND"]["status"] == "never_run"
+    assert not (chain_env / collectors.DASHBOARD_DEBOUNCE_KEY).exists()
+
+
+def test_follow_ups_each_update_the_status_feed(monkeypatch, chain_env):
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        name = argv[argv.index("run") + 1]
+        seen.append(name)
+        job = collectors.BY_NAME[name].job_id
+        return _finished_stdout(name, job, {"rows_stored": 1})
+
+    monkeypatch.setattr(collectors.subprocess, "run", fake_run)
+    assert collectors.run_chain("daily-prices", chain_env) == 0
+    assert seen == ["daily-prices", "release-day", "trend-metrics"]
+    feed = json.loads((chain_env / "serving" / "status.json").read_text())
+    by_job = {row["job"]: row for row in feed["jobs"]}
+    assert by_job["D4"]["status"] == "ok"
+    assert by_job["M1"]["status"] == "ok"
+    assert by_job["TREND"]["status"] == "ok"
+    assert by_job["TREND"]["next_run"] is None
+    assert isinstance(by_job["TREND"]["trigger"], str)
+    assert isinstance(by_job["D4"]["next_run"], str)
+
+
+def test_status_feed_failure_does_not_fail_the_collector(monkeypatch, tmp_path, capsys):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(collectors, "publish_status", boom)
+    monkeypatch.setattr(
+        collectors.subprocess,
+        "run",
+        lambda argv, **kwargs: _finished_stdout("hourly-prices", "H1", {"rows_stored": 1}),
+    )
+    code, result = collectors.run_local_collect("hourly-prices", tmp_path, {})
+    assert code == 0 and result == {"rows_stored": 1}
+    assert "status feed was not updated" in capsys.readouterr().err
+    assert not (tmp_path / "serving" / "status.json").exists()
+
+
+def test_status_job_does_not_trigger_itself(tmp_path):
+    assert collectors.publish_status(tmp_path, {"job": "H1", "outcome": "success", "failed_sources": 0})
+    before = (tmp_path / "serving" / "status.json").read_bytes()
+    assert collectors.publish_status(tmp_path, {"job": "STATUS", "outcome": "success", "failed_sources": 0}) is None
+    assert (tmp_path / "serving" / "status.json").read_bytes() == before
+    assert collectors.record_job_status(
+        "status-feed",
+        0,
+        json.dumps({"message": "job_finished", "job": "STATUS", "outcome": "success"}),
+        "",
+        {},
+        tmp_path,
+    ) is False
+    assert (tmp_path / "serving" / "status.json").read_bytes() == before
+
+
+def test_status_feed_command_rebuilds_without_adding_status(monkeypatch, tmp_path, capsys):
+    lake = tmp_path / "lake"
+    monkeypatch.setenv("LAKE_DIR", str(lake))
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    collectors.publish_status(lake, {"job": "H2", "outcome": "partial", "failed_sources": 0})
+    assert collectors.main(["status-feed"]) == 0
+    assert "serving/status.json jobs=" in capsys.readouterr().out
+    feed = json.loads((lake / "serving" / "status.json").read_text())
+    by_job = {row["job"]: row for row in feed["jobs"]}
+    assert "STATUS" not in by_job
+    assert by_job["H2"]["status"] == "partial"
+    assert by_job["H2"]["last_outcome"] == "partial"
+    assert isinstance(feed["generated_at"], str)
+
+
+def test_run_one_updates_status_and_does_not_chain(monkeypatch, chain_env):
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        name = argv[argv.index("run") + 1]
+        seen.append(name)
+        return _finished_stdout(name, collectors.BY_NAME[name].job_id, {"rows_stored": 1})
+
+    monkeypatch.setattr(collectors.subprocess, "run", fake_run)
+    assert collectors.run_one("daily-prices", chain_env) == 0
+    assert seen == ["daily-prices"]
+    feed = json.loads((chain_env / "serving" / "status.json").read_text())
+    by_job = {row["job"]: row for row in feed["jobs"]}
+    assert by_job["D4"]["status"] == "ok"
+    assert by_job["M1"]["status"] == "never_run"
+
+
+def test_run_one_still_allows_q2_extract_while_run_refuses_it(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(collectors, "run_local_collect", _fake_collect(calls))
+    monkeypatch.setenv("HYBRIDO_MIRROR_DIR", str(tmp_path / "mirror"))
+    monkeypatch.setenv("SEC_USER_AGENT", "example example@example.com")
+    monkeypatch.delenv("INVDASH_Q2_EXTRACT_ENABLED", raising=False)
+    lake = tmp_path / "lake"
+    assert collectors.run_one("q2-company-ir-extract", lake) == 0
+    assert calls == [("q2-company-ir-extract", None)]
+    assert collectors.run_chain("q2-company-ir-extract", lake) == 2
+
+
+def test_collect_status_is_a_manual_job_and_not_a_cronjob():
+    job = yaml.safe_load(collectors.render_job("status-feed"))
+    assert job["metadata"]["name"] == "invdash-manual-status-feed"
+    container = job["spec"]["template"]["spec"]["containers"][0]
+    assert container["args"] == ["status-feed"]
+    assert "command" not in container
+    text = yaml.dump(job)
+    assert "arn:aws:" not in text
+    assert "amazonaws" not in text
+    workloads = (COLLECTORS_DIR / "workloads.yaml").read_text()
+    assert "invdash-status-feed" not in workloads
+    for doc in yaml.safe_load_all(workloads):
+        if doc:
+            assert doc["spec"]["suspend"] is True
+    makefile = (ROOT / "Makefile").read_text()
+    assert "collect-status:\n\t@$(MAKE) collect NAME=status-feed" in makefile
+    planned = subprocess.run(["make", "-n", "collect-status"], cwd=ROOT, capture_output=True, text=True, check=False)
+    assert planned.returncode == 0
+    assert "status-feed" in planned.stdout
+    assert "invdash-collect-job.sh" in planned.stdout
+    assert "status-feed" in collectors.catalog_text()
