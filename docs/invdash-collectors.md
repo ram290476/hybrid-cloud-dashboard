@@ -146,9 +146,9 @@ Locally:
 
 1. When a collector run finishes successfully, in `make collect` follow-ups or the CronJobs (`run_chain` in `scripts/invdash_collectors.py`), and it is one of those jobs, the run writes the same marker: `pending: true`, the first `pending_since`, and `last_trigger`. A backfill counts only when `tickers_completed` is greater than zero. macro-daily has no AWS trigger of its own, and its trend-metrics follow-up does mark. A failed run marks nothing, and a failure to write the marker never fails the collector.
 2. The `invdash-dashboard-build` CronJob runs `invdash_collectors.py dashboard-build` on the AWS weekday schedule (`45 7,9,11,13,15,17,19,21 * * 1-5`, America/New_York). It calls `dashboard_build.handler` with `{"source": "schedule"}` against `/var/lib/invdash/lake`, so it builds only when the marker is set, then clears the marker.
-3. Output goes to `serving/dashboard.json`, `serving/chart_data/`, and `serving/dashboard-build/` in the local lake. The Parquet sync does not upload them, and `serving/dashboard.json` stays blocked unless `make collect-sync-serving-json` is run with the gate open.
+3. Output goes to `serving/dashboard.json`, `serving/chart_data/`, and `serving/dashboard-build/` in the local lake. The Parquet sync does not upload them, and `serving/dashboard.json` stays blocked unless `make collect-sync-serving-json` is run with the gate open. Hybrido reads bucket `hcd-serving`, so the UI still shows the last seed or dash-import until `make lake-publish` copies this snapshot into the local emulators. See [Lake publish](lake-publish.md).
 
-Run it by hand with `make collect-dashboard-build`. The build reads the watchlist the same way the collectors do. Set `WATCHLIST_TICKERS` first, or it exits 1 with the watchlist message.
+Run it by hand with `make collect-dashboard-build`. The build reads the watchlist the same way the collectors do. Set `WATCHLIST_TICKERS` first, or it exits 1 with the watchlist message. Then, with the emulator port forwards up on context `kind-hcd`, run `make lake-publish`.
 
 ### ticker-added
 
@@ -338,4 +338,4 @@ AWS schedules stay enabled until a later investor-dashboard change sets `disable
 
 ## What stays on AWS
 
-`q2-company-ir-collect`, `q2-company-ir-serve`, `deep-dive-collect`, `fund-profile`, `dashboard-build`, and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. The local `dashboard-build` writes `serving/dashboard.json` only into the local lake. This cluster does not upload it, `curated/release_calendar`, or anything else outside the Parquet sync.
+`q2-company-ir-collect`, `q2-company-ir-serve`, `deep-dive-collect`, `fund-profile`, `dashboard-build`, and `status-feed` stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `deep-dive-collect` still does not run here, so `serving/stock/<T>.json` is not part of that copy unless the file is already in the lake.

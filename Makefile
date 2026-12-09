@@ -1,4 +1,4 @@
-.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-dashboard-build collect-ticker-added collect-secrets collect-render
+.PHONY: test test-go test-python test-dotnet test-node demo dev-token contract-test terraform-validate images cluster-up cluster-down deploy local-seed dash-import lake-publish invdash-mirror pf-emulators pf-gateway sync-status lint collect collect-list collect-list-image collect-seed collect-sync collect-sync-dry-run collect-sync-serving-json collect-ls collect-dashboard-build collect-ticker-added collect-secrets collect-render
 
 export PATH := $(HOME)/.dotnet:$(PATH)
 DOTNET ?= dotnet
@@ -13,7 +13,7 @@ test-go:
 	cd sync && go test ./...
 
 test-python:
-	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_invdash_mirror.py scripts/test_invdash_collectors.py -q
+	python3 -m pytest backends/python-aws/tests scripts/test_local_seed.py scripts/test_dash_import.py scripts/test_lake_publish.py scripts/test_invdash_mirror.py scripts/test_invdash_collectors.py -q
 
 test-dotnet:
 	$(DOTNET) test backends/dotnet-azure/tests/DashboardApi.Tests/DashboardApi.Tests.csproj --nologo
@@ -40,6 +40,11 @@ local-seed:
 # DASH_BUCKET, AWS_PROFILE, and AWS_REGION come from the environment.
 dash-import:
 	python3 scripts/dash-import.py
+
+# Copy lake serving outputs into the three local emulators. No cloud credentials.
+# LAKE_DIR defaults to /var/lib/invdash/lake. See docs/lake-publish.md.
+lake-publish:
+	python3 scripts/lake-publish.py
 
 # Read-only mirror of investor-dashboard lake prefixes onto the local disk.
 # INVDASH_BUCKET is required. AWS_PROFILE defaults to invdash-mirror-ro.

@@ -142,3 +142,4 @@ The script exits without writing if `DASH_BUCKET` has no keys under the prefixes
 - Feature PR [#81](https://github.com/ram290476/hybrid-cloud-dashboard/pull/81)
 - [`docs/local-ports.md`](local-ports.md) and wiki [Local Ports](https://github.com/ram290476/hybrid-cloud-dashboard/wiki/Local-Ports)
 - Wiki [Running Locally](https://github.com/ram290476/hybrid-cloud-dashboard/wiki/Running-Locally) and [Dash Import](https://github.com/ram290476/hybrid-cloud-dashboard/wiki/Dash-Import)
+- [`docs/lake-publish.md`](lake-publish.md) copies the local lake's `serving/dashboard.json` and `serving/chart_data/` into the same three stores, with no AWS read
