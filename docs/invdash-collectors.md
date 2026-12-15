@@ -45,6 +45,8 @@ The image is `localhost:5001/hcd-data-jobs`. Tilt builds it. `make images` build
 
 The default pin is `bc235075f00691979e77e5c077d8a0d4be153e8f`, investor-dashboard main after pull request 340. That commit only adds `python-dateutil>=2.9,<3` to the job requirements so pip does not backtrack. Collector names and entrypoints are unchanged. The same value is the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
 
+investor-dashboard `8db067a`, recorded through `61f6deab000fcf7d73a5039554292347760cdef8` in the [sync log](sync/investor-dashboard.md), adds `local_follow.py` and teaches `local_collect.py` to run the JSON jobs and to chain Job Finished with `--follow`. `sync_parquet_to_lake.py` gains `--include-json-jobs`. This image stays on the pin above, so `local_collect.py list` still returns 16 collectors and `aws_json_jobs_stay`. The kube-native Job Finished equivalent, the direct handler CronJobs, and the 23-prefix sync below are the counterparts this repo runs. They do not call those new flags. `INVDASH_REF` moves in a later change.
+
 ## Schedule
 
 Times are America/New_York. Kubernetes CronJob `timeZone` is `America/New_York`. EventBridge `cron(minute hour ? * dow *)` becomes `minute hour * * dow`, with `MON-FRI` as `1-5` and `MON` as `1`. `rate(15 minutes)` becomes `*/15 * * * *`, including weekends, which is what a rate expression does.

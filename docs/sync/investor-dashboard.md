@@ -2,6 +2,42 @@
 
 Shared market UI is copied from `ram290476/investor-dashboard` `main`. The next sync starts after the latest entry.
 
+## 2026-12-15 — `61f6dea`
+
+Reviewed `edf22a0b1d7c89fa27f7c9340c0f08e61867ec6c..61f6deab000fcf7d73a5039554292347760cdef8` (five commits). The previous recorded source is `edf22a0` (#113).
+
+**Upstream:** `61f6deab000fcf7d73a5039554292347760cdef8`.
+
+**Ported:** no shared UI, design assets, themes, or frontend utilities. No collector, seed, sync, or facade code. `docs/invdash-collectors.md` notes that `8db067a`'s local chain is not in the pinned image and that the kube-native jobs stay the counterpart. `INVDASH_REF` stays `bc235075f00691979e77e5c077d8a0d4be153e8f`.
+
+**Skipped:**
+
+- `db24c4170191292fb06560a3a112b59c3b94fbd8` — "Set SEC_USER_AGENT default contact to tagged investordashboard email" (#341). The only edit is `services/data-jobs/src/app/http_client.py`: the `SEC_USER_AGENT` fallback becomes `invdash-collector ram.vellamsetti+investordashboard@mail.grokbot.com`. This repo does not vendor `http_client.py`. Collector Jobs still refuse to start `sec-filings`, `fund-filings`, `q2-company-ir-extract`, and `q2-company-ir-collect` when `SEC_USER_AGENT` is unset, so the fallback is unused on this cluster. The string arrives when `INVDASH_REF` moves.
+- `d6af6d8f6c1b2ffeb2f506b4a8d6d8f4b87c8687` — "Name Inspector-flagged OS packages in the jobs image upgrade" (#342). The edit is `infra/docker/Dockerfile` on `public.ecr.aws/lambda/python:3.12-arm64`, adding `gpgme`, `sqlite-libs`, `glibc`, and `krb5-libs` to the second `dnf` upgrade. This repo's collector image is `deploy/collectors/Dockerfile` (`python:3.12-slim-bookworm`). It downloads the investor-dashboard tree and does not build that Lambda Dockerfile. A pin move does not apply those package names.
+- `4142c0d2d567f3b77eb3d9394c08d834480e4f4f` — "Record AWS Config continuously because daily items cost more" (#351, refs #349). `docs/architecture-infrastructure.md`, `infra/terraform/README.md`, `infra/terraform/modules/audit_logging/main.tf`, and `infra/terraform/tests/security_hub_fixes.tftest.hcl` set that account's Config recorder to `CONTINUOUS` and keep `all_supported` plus global IAM types. This repo has neither doc. `infra/terraform/aws` is the Python Lambda Function URL, an S3 serving bucket, a DynamoDB prefs table, a Cognito user pool, and the GitHub OIDC role `hcd-github-actions`. It has no Config recorder. The GCP, Azure, Cloudflare, and lab roots do not declare one either.
+- `8db067a32f3ce3925b68b14cf70170c6383c7810` — "Run all data jobs on Hybrido behind default-false flags" (#352, refs #347). Evaluated against `scripts/invdash_collectors.py`, `scripts/invdash-collect-job.sh`, `scripts/invdash_lake_seed.py`, and the kube-native Job Finished equivalent. No adapter. See below.
+- `61f6deab000fcf7d73a5039554292347760cdef8` — "Suspend GuardDuty in place and drop nine low-score alarms" (#355, refs #354). `docs/architecture-infrastructure.md`, `docs/operations.md`, `infra/terraform/**`, and `services/data-jobs/tests/test_alarm_audit_tf.py` plus `test_security_cost_tf.py` record a detector suspend and nine alarm deletions in that account. This repo has neither doc and no GuardDuty detector, alarm module, or those tests. The AWS root listed above does not declare them.
+
+### `8db067a` local jobs
+
+The commit makes the six JSON jobs runnable from `local_collect.py` (they leave `AWS_JSON_JOBS` and become `JSON_JOBS`), adds `local_follow.py` (`--follow`, `--own-events`, `ticker-added`, `sync-tickers`, `due`), and adds `sync_parquet_to_lake.py --include-json-jobs`. It also adds default-false Terraform flags, a Roles Anywhere write module, a `SKIP_HYBRIDO_DEPLOY_JOB_INVOKE` guard on investor-dashboard `.github/workflows/deploy.yml`, and `release_day.one_offs_enabled()`. The Terraform, the deploy workflow, `docs/architecture-infrastructure.md`, `infra/terraform/README.md`, and `docs/runbooks/hybrido-local-parquet.md` describe that account. This repo has none of those files. `release_day.py` is not vendored.
+
+What this repo already runs, at the current pin:
+
+- The 16 Parquet collectors go through `local_collect.py run`. fund-profile, deep-dive-collect, and q2-company-ir-collect call the handlers directly, because `local_collect.py run` on this pin cannot start `AWS_JSON_JOBS`. CronJobs stay `suspend: true`.
+- Follow-ups are one level (release-day, then trend-metrics). A finished collector writes `serving/dashboard-build/_debounce.json`. The dashboard-build CronJob publishes when that marker is set. ticker-added compares `WATCHLIST_TICKERS` with `_hybrido/watchlist-seen.json` and runs five collectors. The status feed rewrites `serving/status.json` in the lake. Nothing is published to EventBridge.
+- `INVDASH_Q2_EXTRACT_ENABLED` stays false, so a local Q2C run does not start extract while Dash's `job:Q2C?partial` rule can still start it. The entrypoint removes `SCHEDULER_ROLE_ARN`, so release-day does not create `at()` schedules. `INVDASH_CUTOVER_GATE` stays false. The Parquet sync uploads the 23 prefixes. `--include-serving-json` is only `make collect-sync-serving-json`. `serving/dashboard.json` stays off that upload.
+
+Calling the new flags against this pin would fail: `local_collect.py` here has no `--follow`, and `sync_parquet_to_lake.py` has no `--include-json-jobs`. After a pin move, still leave them unwired until a cutover change says otherwise. `--follow` would also start status-feed and dashboard-build, and `--own-events` would start extract, while the AWS rules are still the writers. `--include-json-jobs` uploads `serving/dashboard.json`, `serving/status.json`, and raw prefixes. Upstream `sync-tickers` stores `.hybrido/seen-tickers.json`; this repo keeps `_hybrido/watchlist-seen.json`. Upstream ticker-added also runs q2-company-ir-collect and deep-dive-collect. Those two stay on their own suspended CronJobs here. The seed allowlist in `scripts/invdash_lake_seed.py` stays the 23 Parquet prefixes. `EXTRA_PARQUET_PREFIXES` (`curated/release_links`) is part of `--include-json-jobs` and is not seeded.
+
+`deploy/collectors/Dockerfile` still asserts `len(data['collectors'])==16`. At `8db067a` the 16 Parquet collectors stay in `collectors` and the JSON jobs move to `json_jobs`, so that assert still passes. `run` without `--follow` still prints `{collector, result}`.
+
+**Follow-up (not this sync):** move `INVDASH_REF` to `61f6deab000fcf7d73a5039554292347760cdef8` in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py` when the image should pick up `http_client.py` and the new scripts. Do not point CronJobs at `--follow`, `--own-events`, `ticker-added`, `sync-tickers`, `due`, or `--include-json-jobs` in that bump. `d6af6d8` still needs a separate decision if the Lambda base image is ever built here. Do not apply the investor-dashboard Terraform from this repo.
+
+**Hybrid behavior kept:** `frontend/hybrid.html`, local `config.json` dev auth (`authMode: dev`, `DEV_INJECT_TOKEN`), the facade, and `hcd-sync` are unchanged.
+
+Issue #126.
+
 ## 2026-12-09 — `edf22a0`
 
 Reviewed `bc235075f00691979e77e5c077d8a0d4be153e8f..edf22a0b1d7c89fa27f7c9340c0f08e61867ec6c` (one commit). The previous recorded source is `bc23507` (#105).
