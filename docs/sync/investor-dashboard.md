@@ -2,6 +2,28 @@
 
 Shared market UI is copied from `ram290476/investor-dashboard` `main`. The next sync starts after the latest entry.
 
+## 2026-12-16 — `86164ff`
+
+Reviewed `61f6deab000fcf7d73a5039554292347760cdef8..86164ff05a5292d68b0ac8258eea966a0b5b6a4a` (one commit). The previous recorded source is `61f6dea` (#127).
+
+**Upstream:** `86164ff05a5292d68b0ac8258eea966a0b5b6a4a` — "Show NVDA margin rates beside the dollar cards (refs #356) (#357)".
+
+**Ported:** the NVDA sample row in `docs/deep-dive-plan/README.md`. The deleted line matched this file. The new row is the quarter ended 2026-10-25 (FY2027 Q3): revenue $115.844B, gross margin 74.8%, operating margin 66.9%, and a company-level `growth_margin` section (#356). No shared UI module, design asset, theme, or frontend utility. `INVDASH_REF` stays `bc235075f00691979e77e5c077d8a0d4be153e8f`.
+
+The Research page already draws these cards when a served document contains them. `frontend/deep-dive.js` does not branch on the ticker. A `growth_margin` section is assembled as `headline-card` panels (the same path as every archetype other than `segment_revenue_mix`). `formatMetricValue` prints `unit: "ratio"` as a percent, so 0.7482 renders as 74.8%. The chip map sends the catalog title `Margin rates` to `Margins`. `panel.notes` renders the section note, and `hide_when_empty` drops a panel with no reported value. `frontend/deep-dive.test.js` already covers that card (percent, QoQ, YoY, sparkline, pattern label, pending review, closed quarterly detail with a ratio cell). The pinned assembler at `bc23507` already implements `deep_dive.derived` with `op: "ratio"` and lists `growth_margin` as an archetype, so no renderer change is waiting on this commit.
+
+**Skipped:**
+
+- `services/data-jobs/src/functions/company_ir/catalog/NVDA.json` adds a `derived` block (`gross_margin` = `gross_profit` / `revenue_gaap`, `operating_margin` = `operating_income` / `revenue_gaap`, both `op: "ratio"`) and a `margins` section (`archetype: "growth_margin"`, `hide_when_empty: true`). This repo does not vendor the catalog. The section layout comes from the catalog inside the collector image.
+- `services/data-jobs/tests/test_deep_dive.py` asserts those ratios for the recorded quarters through 2027Q3 (gross margin 0.7482, operating margin 0.6692, dollar deceleration cleared, rate card still proposed). This repo has no copy of that test.
+- `docs/deep-dive.md` adds one sentence that NVIDIA uses the same `growth_margin` section for the quarter ended Oct 25, 2026. This repo has no `docs/deep-dive.md`. The #113 sync skipped the same file.
+
+**`INVDASH_REF` stays.** The catalog reaches the collectors only when the pin moves. Moving it to `86164ff` would also check out every commit since `bc23507`, including `8db067a`'s local job runner (`--follow`, `--own-events`, `ticker-added`, `sync-tickers`, `due`, `--include-json-jobs`). #127 left that bump as a follow-up and said those flags stay unwired. This catalog commit does not make that bump safer, and there is no way to take `NVDA.json` alone: the pin is one tree. The rates are not produced until a later pin that includes both the existing ratio assembler and this catalog. When that bump happens, point it at `86164ff05a5292d68b0ac8258eea966a0b5b6a4a` (the #127 target `61f6dea` is now behind this commit) and still do not point CronJobs at those flags. Do not apply investor-dashboard Terraform from this repo.
+
+**Hybrid behavior kept:** `frontend/hybrid.html`, local `config.json` dev auth (`authMode: dev`, `DEV_INJECT_TOKEN`), the facade, and `hcd-sync` are unchanged.
+
+Issue #128.
+
 ## 2026-12-15 — `61f6dea`
 
 Reviewed `edf22a0b1d7c89fa27f7c9340c0f08e61867ec6c..61f6deab000fcf7d73a5039554292347760cdef8` (five commits). The previous recorded source is `edf22a0` (#113).
