@@ -23,3 +23,15 @@ output "green_function_url" {
   description = "HTTPS endpoint for the green alias."
   value       = module.python_lambda.green_function_url
 }
+
+output "monthly_budget" {
+  description = "Monthly AWS Budgets cost cap and whether email notifications are attached."
+  value = {
+    name               = aws_budgets_budget.monthly.name
+    budget_type        = aws_budgets_budget.monthly.budget_type
+    limit_amount       = aws_budgets_budget.monthly.limit_amount
+    limit_unit         = aws_budgets_budget.monthly.limit_unit
+    time_unit          = aws_budgets_budget.monthly.time_unit
+    notification_count = length(aws_budgets_budget.monthly.notification)
+  }
+}

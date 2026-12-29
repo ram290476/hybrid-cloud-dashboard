@@ -134,7 +134,7 @@ VS Code: open `hybrid-cloud-dashboard.code-workspace`. Tasks wrap the make targe
 
 ## Deploy each cloud
 
-Terraform is the infrastructure tool. Every root sets `required_version >= 1.6.0`. CI installs HashiCorp Terraform 1.9.8 and only validates. Do not apply from this repo until the new accounts exist.
+Terraform is the infrastructure tool. Every root sets `required_version >= 1.6.0`. CI installs HashiCorp Terraform 1.9.8, checks format, validates each root, and runs the AWS plan-time budget test. Do not apply from this repo until the new accounts exist.
 
 ```bash
 make terraform-validate
@@ -143,12 +143,14 @@ make terraform-validate
 | Root | What a later apply would create |
 | --- | --- |
 | `infra/terraform/gcp` | Cloud Run `go-api` (min instances 0), two buckets, Firestore database `hcd`, Workload Identity pool, budget only when `billing_account` is set |
-| `infra/terraform/aws` | Lambda function `py-api` (ARM64 container image, aliases `blue` and `green`, Function URL on each alias, `reserved_concurrent_executions` default **0**), S3, DynamoDB, Cognito pool, GitHub OIDC role for `ram290476/hybrid-cloud-dashboard` |
+| `infra/terraform/aws` | Lambda function `py-api` (ARM64 container image, aliases `blue` and `green`, Function URL on each alias, `reserved_concurrent_executions` default **0**), S3, DynamoDB, Cognito pool, GitHub OIDC role for `ram290476/hybrid-cloud-dashboard`, monthly COST budget (`monthly_budget_usd`, default **15**) with email at 80% actual and 100% forecasted when `budget_emails` is set |
 | `infra/terraform/azure` | Linux F1 plan, two web apps, storage, Cosmos with `free_tier_enabled`, user-assigned identity |
 | `infra/terraform/cloudflare` | No Cloudflare objects unless `enable_cloudflare_dns` is true (default **false**). Output `facade_hostname` is the GoDaddy CNAME target. Load Balancing is not defined |
 | `infra/terraform/labs` | EKS / AKS / GKE sketches. Not referenced by the cloud roots |
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the tests and `terraform validate` with HashiCorp Terraform 1.9.8. Actions are pinned to commit SHAs. `release.yml` is `workflow_dispatch` only and exits before any cloud call until the OIDC variable for that cloud is set. No cloud keys are stored.
+The AWS monthly budget defaults to **$15 USD**. Set `budget_emails` to a list of recipient addresses in an untracked tfvars file or `-var` when a later apply is allowed. The default is empty, so validate and plan stay notification-less and no real email is committed. Leave `budget_emails` empty to keep the budget without alerts, the same way the GCP root skips its budget when `billing_account` is empty.
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the tests, `terraform fmt`, `terraform validate`, and the AWS plan-time budget test with HashiCorp Terraform 1.9.8. Actions are pinned to commit SHAs. `release.yml` is `workflow_dispatch` only and exits before any cloud call until the OIDC variable for that cloud is set. No cloud keys are stored.
 
 Auth in the cloud is a new Cognito pool in a new AWS account. `AUTH_MODE=cognito` returns 401 until `COGNITO_ISSUER` exists. Local mode is `AUTH_MODE=dev`.
 
