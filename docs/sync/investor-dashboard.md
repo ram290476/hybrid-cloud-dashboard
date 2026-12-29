@@ -2,6 +2,28 @@
 
 Shared market UI is copied from `ram290476/investor-dashboard` `main`. The next sync starts after the latest entry.
 
+## 2026-12-29 — `06468a2`
+
+Reviewed `86164ff05a5292d68b0ac8258eea966a0b5b6a4a..06468a2bba69ec2842287a441f35fdf545321172` (two commits). The previous recorded source is `86164ff` (#129).
+
+**Upstream:** `06468a2bba69ec2842287a441f35fdf545321172`.
+
+**Ported:** the watchlist copy in `frontend/account-settings.js`. Adding a ticker no longer says history backfills automatically. The toast, the add-field hint, and the settings footer now say price history starts on the next backfill, within about 15 minutes, and that adding a ticker does not start a collector immediately. `frontend/settings-model.test.js` uses the trigger label `Every 15 minutes` in the data-refresh label test. `frontend/settings-scroll.test.js` asserts the new hint and footer. `INVDASH_REF` stays `bc235075f00691979e77e5c077d8a0d4be153e8f`.
+
+**Skipped:**
+
+- `a4f04d4f0088e0dde7b425e412ff588533b9e77d` — "Lower the AWS monthly budget cap to $15 (refs #345) (#346)". `README.md`, `docs/architecture-infrastructure.md`, `docs/operations.md`, `infra/terraform/README.md`, `infra/terraform/variables.tf`, `infra/terraform/terraform.tfvars.example`, `infra/terraform/modules/observability/main.tf`, and `infra/terraform/tests/plan_time_count.tftest.hcl` set that account's monthly AWS Budgets cap to 15 USD. This repo has none of those investor-dashboard files. `infra/terraform/aws` is the Python Lambda Function URL, an S3 serving bucket, a DynamoDB prefs table, a Cognito user pool, and the GitHub OIDC role `hcd-github-actions`. It has no AWS Budgets resource. The GCP, Azure, Cloudflare, and lab roots do not declare one either. Nothing was applied.
+- `06468a2` data-jobs, Terraform, and investor-dashboard docs. `services/data-jobs/scripts/local_collect.py` and `local_follow.py` drop the ticker-added trigger from q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings. `backfill.py` queues watchlist symbols with no checkpoint on a scheduled run. `status_feed.py` labels BACKFILL `Every 15 minutes`. `yahoo.py`, `observability.py`, and `prefs_api.py` update comments. Tests cover the new scan and the removed rules. `infra/terraform/variables.tf` and `plan_time_count.tftest.hcl` remove those five ticker-added rules. `docs/architecture-infrastructure.md`, `docs/operations.md`, `docs/runbooks/hybrido-local-parquet.md`, `README.md`, and `.github/workflows/deploy.yml` describe that account. This repo does not vendor those files. The collector image stays on the pin above. The kube-native `ticker-added` CronJob still runs the five Parquet collectors for a new `WATCHLIST_TICKERS` symbol. `scripts/local_status_feed.py` still labels BACKFILL `When a ticker is added`, matching `status_feed.py` at `bc23507`.
+- Design-ref HTML under `frontend/design-ref/ai-generated/` still has the old footer sentence. investor-dashboard `design/ai-generated/*.dc.html` did not change in these two commits, so those snapshots stay as they are.
+
+**`INVDASH_REF` stays.** Moving the pin to `06468a2` would also check out every commit since `bc23507`, including `8db067a`'s local job runner. The pin is one tree, so the backfill watchlist scan cannot be taken alone. On this cluster a collector pod has no AWS credentials and no prefs table. At `bc23507`, `local_collect.py run backfill --event '{"source":"schedule"}'` with an empty `WATCHLIST_TICKERS` finishes idle. At `06468a2` the same run calls `watchlist_tickers()`, falls through to a DynamoDB scan, and exits 1 with `NoCredentialsError`. `backfill` is not in `WATCHLIST_JOBS`, so the wrapper would not stop that run first. The 15-minute backfill CronJob would stop working on the current empty-watchlist path. `hcd-sync` does not import investor-dashboard, but the collectors would not keep working, so the pin stays. Do not apply investor-dashboard Terraform from this repo.
+
+**Ticker-added check.** Upstream, a ticker add now starts only `q2-company-ir-collect` and `deep-dive-collect`. This repo did not take that change, because the pin stayed. The facade routes `/api/v1/prefs` and does not start collectors. `hcd-sync` merges prefs tickers and does not start collectors. Tilt applies the collector CronJobs and does not unsuspend them. The UI `onTickerAdded` callback selects the ticker and refreshes dashboard data. The kube-native chain from #125 still assumes a new `WATCHLIST_TICKERS` symbol starts q1-fundamentals, short-interest, backfill, sec-filings, and fund-filings, and it records handled symbols in `_hybrido/watchlist-seen.json`. That chain matches the pin, not the new upstream rules. `invdash-backfill` (`*/15 * * * *`) and `invdash-ticker-added` (`*/10 * * * *`) stay `suspend: true`. While they stay suspended, a ticker added in the UI or in `WATCHLIST_TICKERS` does not get local price history unless someone runs a collector by hand. Nothing was unsuspended.
+
+**Hybrid behavior kept:** `frontend/hybrid.html`, local `config.json` dev auth (`authMode: dev`, `DEV_INJECT_TOKEN`), the facade, and `hcd-sync` are unchanged.
+
+Issue #131.
+
 ## 2026-12-16 — `86164ff`
 
 Reviewed `61f6deab000fcf7d73a5039554292347760cdef8..86164ff05a5292d68b0ac8258eea966a0b5b6a4a` (one commit). The previous recorded source is `61f6dea` (#127).
