@@ -40,7 +40,7 @@ RUN curl -fsSL -o /tmp/invdash.tar.gz "${INVDASH_REPO}/archive/${INVDASH_REF}.ta
     && python services/data-jobs/scripts/local_collect.py list \
         | python -c "import json,sys; data=json.load(sys.stdin); assert len(data['collectors'])==16"
 
-COPY scripts/invdash_collectors.py scripts/invdash_lake_seed.py scripts/invdash-mirror.py /opt/hcd/
+COPY scripts/invdash_collectors.py scripts/invdash_lake_seed.py scripts/local_status_feed.py scripts/invdash-mirror.py /opt/hcd/
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

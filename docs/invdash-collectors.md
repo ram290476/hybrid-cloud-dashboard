@@ -41,7 +41,7 @@ sync CronJob (profile invdash-hybrido-parquet-write)
     -> python services/data-jobs/scripts/sync_parquet_to_lake.py --lake-dir /var/lib/invdash/lake
 ```
 
-The image is `localhost:5001/hcd-data-jobs`. Tilt builds it. `make images` builds the same Dockerfile as `hcd-data-jobs:ci` for the images CI job. The build downloads investor-dashboard at `INVDASH_REF`.
+The image is `localhost:5001/hcd-data-jobs`. Tilt builds it. `make images` builds the same Dockerfile as `hcd-data-jobs:ci` for the images CI job, then runs `python3 -c "import invdash_collectors"` inside that image so a missing `/opt/hcd` script fails the build check. The build downloads investor-dashboard at `INVDASH_REF`. The Dockerfile copies `invdash_collectors.py` and every local script it imports, including `local_status_feed.py`, into `/opt/hcd`.
 
 The default pin is `bc235075f00691979e77e5c077d8a0d4be153e8f`, investor-dashboard main after pull request 340. That commit only adds `python-dateutil>=2.9,<3` to the job requirements so pip does not backtrack. Collector names and entrypoints are unchanged. The same value is the `INVDASH_REF` default in the Makefile, `deploy/collectors/Dockerfile`, and `scripts/invdash_collectors.py`.
 
@@ -124,7 +124,7 @@ make collect-list-image
 make deploy          # build, kind-load dev-<ref>, and apply the overlay
 ```
 
-`make collect-list` prints this repo's schedule catalog. `make collect-list-image` runs `python services/data-jobs/scripts/local_collect.py list` inside the CI image, which is the investor-dashboard entrypoint.
+`make collect-list` prints this repo's schedule catalog. `make collect-list-image` runs `python services/data-jobs/scripts/local_collect.py list` inside the CI image, which is the investor-dashboard entrypoint. `make images` also imports `invdash_collectors` from `/opt/hcd` in that image.
 
 ## Run one collector, seed, or sync
 
