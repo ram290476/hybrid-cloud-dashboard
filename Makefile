@@ -134,6 +134,7 @@ images:
 	docker build -f facade/Dockerfile -t hcd-facade:ci .
 	docker build -f backends/go-gcp/Dockerfile -t hcd-go-gcp:ci .
 	docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t hcd-data-jobs:ci .
+	docker run --rm --entrypoint python3 -e PYTHONPATH=/opt/hcd hcd-data-jobs:ci -c "import invdash_collectors"
 
 # The data-jobs image tag follows INVDASH_REF (dev-<first 12 chars>), so a new
 # pin gives a new tag. deploy always runs docker build; with a warm layer cache

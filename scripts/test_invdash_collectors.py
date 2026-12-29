@@ -3,8 +3,10 @@
 Account ids in this file are the all-zero placeholder, not a real account.
 """
 
+import ast
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -637,6 +639,90 @@ def test_image_pin_is_shared_and_the_dockerfile_does_not_listen():
     assert ref in tilt
     assert 'build_args = {"INVDASH_REF": INVDASH_REF}' in tilt
     assert 'port_forwards = "8080:8080"' in tilt
+
+
+def _imported_top_level_modules(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.split(".", 1)[0])
+    return names
+
+
+def _local_scripts_needed_by_collectors() -> set[str]:
+    pending = [SCRIPTS / "invdash_collectors.py"]
+    needed: set[str] = set()
+    seen: set[Path] = set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        needed.add(path.name)
+        for name in _imported_top_level_modules(path):
+            candidate = SCRIPTS / f"{name}.py"
+            if candidate.is_file():
+                pending.append(candidate)
+    return needed
+
+
+def _dockerfile_hcd_copies(text: str) -> set[str]:
+    copied: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith("COPY "):
+            continue
+        parts = line.split()
+        dest = parts[-1].rstrip("/")
+        if dest != "/opt/hcd":
+            continue
+        for src in parts[1:-1]:
+            if src.startswith("--"):
+                continue
+            copied.add(Path(src).name)
+    return copied
+
+
+def _tilt_data_jobs_only(text: str) -> set[str]:
+    match = re.search(
+        r'docker_build\(\s*"localhost:5001/hcd-data-jobs".*?only\s*=\s*\[(.*?)\]',
+        text,
+        re.S,
+    )
+    assert match, "Tiltfile is missing the hcd-data-jobs only= list"
+    return set(re.findall(r'"([^"]+)"', match.group(1)))
+
+
+def test_collector_image_and_tilt_include_scripts_invdash_collectors_imports():
+    needed = _local_scripts_needed_by_collectors()
+    assert "invdash_collectors.py" in needed
+    assert "local_status_feed.py" in needed
+    assert "invdash_lake_seed.py" in needed
+
+    dockerfile = (ROOT / "deploy" / "collectors" / "Dockerfile").read_text()
+    copied = _dockerfile_hcd_copies(dockerfile)
+    missing_from_image = sorted(needed - copied)
+    assert not missing_from_image, (
+        "deploy/collectors/Dockerfile must COPY every script invdash_collectors.py "
+        f"imports into /opt/hcd; missing: {missing_from_image}"
+    )
+
+    tilt_only = _tilt_data_jobs_only((ROOT / "Tiltfile").read_text())
+    missing_from_tilt = sorted(
+        f"scripts/{name}" for name in needed if f"scripts/{name}" not in tilt_only
+    )
+    assert not missing_from_tilt, (
+        "Tiltfile only= for hcd-data-jobs must list every script "
+        f"invdash_collectors.py imports; missing: {missing_from_tilt}"
+    )
+
+    makefile = (ROOT / "Makefile").read_text()
+    assert '-c "import invdash_collectors"' in makefile
+    assert "PYTHONPATH=/opt/hcd" in makefile
 
 
 def test_cutover_gate_blocks_upload_and_rejects_the_placeholder(monkeypatch, tmp_path):

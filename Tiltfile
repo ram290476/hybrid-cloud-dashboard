@@ -58,6 +58,7 @@ docker_build(
         "deploy/collectors/Dockerfile",
         "scripts/invdash_collectors.py",
         "scripts/invdash_lake_seed.py",
+        "scripts/local_status_feed.py",
         "scripts/invdash-mirror.py",
     ],
 )

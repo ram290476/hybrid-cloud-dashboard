@@ -43,6 +43,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
       - name: Build facade, go-gcp, and data-jobs
         run: make images
+      - name: Import invdash_collectors inside the data-jobs image
+        run: docker run --rm --entrypoint python3 -e PYTHONPATH=/opt/hcd hcd-data-jobs:ci -c "import invdash_collectors"
 
   terraform:
     # HashiCorp Terraform 1.9.8. Each root sets required_version >= 1.6.0.
