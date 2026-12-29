@@ -2,12 +2,14 @@
 # investor-dashboard pin bc235075f00691979e77e5c077d8a0d4be153e8f
 # CronJob timeZone is America/New_York. Kubernetes has no year field and no '?'.
 # Sync is hourly at minute 40 on weekdays. The investor-dashboard contract does not set that cadence.
-# suspend is true until the cutover gate is opened. This file does not disable AWS schedules.
+# Local overlay: every invdash-* CronJob except invdash-sync has suspend false.
+# invdash-sync stays suspend true. INVDASH_CUTOVER_GATE stays false. AWS schedules stay on.
+# This file does not disable AWS schedules and is not applied to AWS, Azure, or GCP.
 # trend-metrics and q2-company-ir-extract have no CronJob.
 # dashboard-build and ticker-added are the local stand-ins for the EventBridge rules that
 # start them on AWS. stock-payloads builds serving/stock and serving/funds from the lake.
 # fund-profile, deep-dive-collect, and q2-company-ir-collect write only to the lake PVC.
-# They stay suspended. q2-company-ir-collect does not run q2-company-ir-extract.
+# q2-company-ir-collect does not run q2-company-ir-extract.
 # See docs/invdash-collectors.md and docs/stock-payloads.md.
 apiVersion: batch/v1
 kind: CronJob
@@ -133,7 +135,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "45 16 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -233,7 +235,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "5 10-16 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -333,7 +335,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "15 * * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -433,7 +435,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "25 6-22 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -533,7 +535,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "45 17 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -633,7 +635,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "0 7 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -733,7 +735,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "30 8 * * 1"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -833,7 +835,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "30 18 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -933,7 +935,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "50 16 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1033,7 +1035,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "*/15 * * * *"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1133,7 +1135,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "15 19 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1233,7 +1235,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "35 6 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1333,7 +1335,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "0 6 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1433,7 +1435,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "0 7 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1533,7 +1535,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "45 7,9,11,13,15,17,19,21 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1632,7 +1634,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "*/10 * * * *"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1731,7 +1733,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "15 8 * * 1"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1830,7 +1832,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "0 8 * * 1"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -1929,7 +1931,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "0 8 * * 1"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2
@@ -2028,7 +2030,7 @@ metadata:
 spec:
   timeZone: America/New_York
   schedule: "15 7 * * 1-5"
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 2

@@ -30,7 +30,29 @@ docker_build(
     only = ["frontend", "deploy/base/frontend"],
 )
 
-k8s_yaml(kustomize("deploy/overlays/local"))
+# Local watchlist. The committed ConfigMap keeps WATCHLIST_TICKERS empty.
+# This helper reads ~/.config/invdash-collectors.env (or INVDASH_COLLECTORS_ENV)
+# or the gitignored file deploy/overlays/local/collectors/watchlist.local and
+# injects that value into the rendered overlay so a Tilt reload does not wipe it.
+# Missing files mean the empty default. See docs/invdash-collectors.md.
+_watch_sources = str(local(
+    ["python3", "scripts/invdash_local_watchlist.py", "--sources"],
+    quiet = True,
+)).split("\n")
+for _src in _watch_sources:
+    _src = _src.strip()
+    if _src:
+        watch_file(_src)
+
+# kustomize() registers the overlay files with Tilt. The applied YAML is the
+# same render with WATCHLIST_TICKERS filled from the untracked local file.
+# Tilt rejects a second ConfigMap of the same name, so the value is injected
+# into the kustomize output instead of applied twice.
+_ = kustomize("deploy/overlays/local")
+k8s_yaml(blob(str(local(
+    ["python3", "scripts/invdash_local_watchlist.py", "--kustomize", "deploy/overlays/local"],
+    quiet = True,
+))))
 k8s_resource("facade", port_forwards = "8080:8080")
 k8s_resource("lgtm", port_forwards = "3000:3000", extra_pod_selectors = [{"app": "lgtm"}])
 # Green stays at 0 replicas until a color flip. tilt ci must not wait for those pods.

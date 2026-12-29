@@ -25,11 +25,11 @@ ticker-added CronJob (every 10 minutes)
     -> compares WATCHLIST_TICKERS with the symbols already handled, runs the five
        ticker-added collectors once per new symbol
 
-fund-profile CronJob (Monday 08:00, suspended)
+fund-profile CronJob (Monday 08:00, runs on local kind)
     -> fund_profile.handler({}) writes curated/fund_profile and raw/fund_profile on the lake
-deep-dive-collect CronJob (Monday 08:00, suspended)
+deep-dive-collect CronJob (Monday 08:00, runs on local kind)
     -> deep_dive.handler({}) writes curated/deep_dive on the lake
-q2-company-ir-collect CronJob (weekdays 07:15, suspended)
+q2-company-ir-collect CronJob (weekdays 07:15, runs on local kind)
     -> company_ir.collect_handler, {"reason": "weekly"} on Monday and {"reason": "schedule"} otherwise
     -> writes raw/company_ir on the lake and does not run q2-company-ir-extract
 
@@ -81,9 +81,9 @@ The sync cadence is not in the investor-dashboard contract. This repo runs it ho
 
 Follow-ups run once, in that order, in the same Job. A follow-up does not schedule its own follow-ups, so daily-prices runs release-day and then trend-metrics a single time. If release-day fails, trend-metrics still runs, and the Job exits non-zero.
 
-`trend-metrics` and `q2-company-ir-extract` have no CronJob. `q2-company-ir-collect` has a suspended CronJob that only collects into the local lake. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while Dash's `job:Q2C?partial` rule still starts extract on Lambda. That rule matches a collect outcome of success or partial. A local Q2C run does not start extract in either case. Both sides would write `curated/company_metrics/` otherwise. Handle that AWS rule before extract is enabled here.
+`trend-metrics` and `q2-company-ir-extract` have no CronJob. `q2-company-ir-collect` has a local CronJob that only collects into the local lake. `q2-company-ir-extract` stays refused until `INVDASH_Q2_EXTRACT_ENABLED` is `true`. Leave that false while Dash's `job:Q2C?partial` rule still starts extract on Lambda. That rule matches a collect outcome of success or partial. A local Q2C run does not start extract in either case. Both sides would write `curated/company_metrics/` otherwise. Handle that AWS rule before extract is enabled here.
 
-Every CronJob is created with `suspend: true`. While AWS schedules are still on, a local cron would upsert the same yearly partitions. Leave the CronJobs suspended. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
+Local kind and AWS follow different rules. On the local overlay, every `invdash-*` CronJob except `invdash-sync` is `suspend: false`, including `ticker-added`. Local collector runs write the kind lake at `/var/lib/invdash/lake` and cost nothing on this cluster. `invdash-sync` stays `suspend: true`: it is the only job with AWS credentials, and it uploads Parquet to S3. `INVDASH_CUTOVER_GATE` stays `false`. AWS, Azure, and GCP overlays and Terraform are unchanged. This repo does not disable AWS schedules and does not set `disable_hybrido_collector_schedules`.
 
 Local runs still do not publish EventBridge `Job Finished` events. The two things those events did on AWS, starting `dashboard-build` and the ticker-added runs, have a kube-native local equivalent. See [Local Job Finished equivalent](#local-job-finished-equivalent). The status feed, which also ran on those events, writes `serving/status.json` in the local lake after each finished collector. Nothing is published to AWS and the cutover gate stays closed.
 
@@ -93,7 +93,7 @@ Cutover order, from the investor-dashboard runbook:
 2. The local Job Finished equivalent exists (see below). `INVDASH_CUTOVER_GATE` still stays `false` until the cutover itself is approved.
 3. Disable the AWS Scheduler schedules in a later investor-dashboard deploy. That step is not wired here.
 4. `make collect-sync` and, at that point, `make collect-sync-serving-json`.
-5. Remove `suspend: true` from the CronJobs.
+5. Open the cutover gate and unsuspend `invdash-sync` only after AWS schedules are off. Local collector CronJobs already run on kind before that step.
 
 `INVDASH_CUTOVER_GATE` stays `false`. A real sync exits 1 before it calls `aws` while that value is false. A dry-run is still allowed. Setting the flag does not disable AWS schedules.
 
@@ -113,7 +113,7 @@ An init container chowns the mount to uid 65532 and sets the directory mode to `
 
 ## Image and Tilt
 
-`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. Tilt gives that image its own tag (`localhost:5001/hcd-data-jobs:tilt-<hash>`) and passes `INVDASH_REF` as a build arg, so a new pin gives a new Tilt tag. Set the `INVDASH_REF` environment variable to override the default. Tilt does not push a `dev-<ref>` tag to the registry on port 5001. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
+`tilt up` builds `localhost:5001/hcd-data-jobs` and applies `deploy/overlays/local`, including the CronJobs. Tilt renders that overlay, then fills ConfigMap `WATCHLIST_TICKERS` from the untracked local file described in [Watchlist source](#watchlist-source). Tilt gives that image its own tag (`localhost:5001/hcd-data-jobs:tilt-<hash>`) and passes `INVDASH_REF` as a build arg, so a new pin gives a new Tilt tag. Set the `INVDASH_REF` environment variable to override the default. Tilt does not push a `dev-<ref>` tag to the registry on port 5001. The first build clones investor-dashboard and compiles `aws_signing_helper`, so it needs network access to GitHub, the Go module proxy, and PyPI.
 
 `make deploy` derives the image tag from `INVDASH_REF`: `localhost:5001/hcd-data-jobs:dev-<first 12 characters of INVDASH_REF>`. Changing the pin therefore gives a new tag, and pods that start afterwards run the new image. It always runs `docker build` with `--build-arg INVDASH_REF=...` (a warm layer cache makes that quick, and it picks up edits to the copied scripts). It never reuses an older `:dev` or `:ci` image. It loads the tag into the kind node with `kind load docker-image --name hcd`, rewrites the data-jobs image in the rendered overlay to that tag, and applies it with `kubectl --context kind-hcd`. `make deploy INVDASH_REF=<sha>` works without regenerating `deploy/overlays/local/collectors/workloads.yaml`. `make collect-render` writes the default tag into that file, and a test keeps it in step with the renderer.
 
@@ -147,13 +147,13 @@ Every `kubectl` call in these targets passes `--context kind-hcd`. The host's cu
 
 `make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` use that same Job machinery. Their command is `invdash_collectors.py` with the job name, not `local_collect.py run`, because those three are not in the Parquet collector list. They still mount only the lake PVC. Each one updates `serving/status.json` when it finishes.
 
-`make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run uses `run-one`, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The suspended CronJob for the scheduled collectors still uses `run`, which does apply it. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
+`make collect NAME=trend-metrics` runs that one collector and does not chain a follow-up. A hand run uses `run-one`, so it does not apply the wrapper's `INVDASH_Q2_EXTRACT_ENABLED` refusal. The local CronJob for the scheduled collectors still uses `run`, which does apply it. Leave the flag false while the AWS `job:Q2C?partial` rule is enabled.
 
 `make collect-ls` prints a parquet count per allowlisted prefix. A zero count before the first successful collect is expected.
 
 ## Local Job Finished equivalent
 
-On AWS, EventBridge starts `dashboard-build` after a list of jobs finish and starts five collectors when a ticker is added. Local runs have no event bus. These two local jobs do the same work with plain Kubernetes objects and files in the lake. Nothing is sent to AWS, and the CronJobs stay suspended with the rest.
+On AWS, EventBridge starts `dashboard-build` after a list of jobs finish and starts five collectors when a ticker is added. Local runs have no event bus. These two local jobs do the same work with plain Kubernetes objects and files in the lake. Nothing is sent to AWS. On local kind those CronJobs run on their schedules.
 
 ### dashboard-build
 
@@ -185,7 +185,7 @@ Run it by hand with `make collect-ticker-added`. Patch the list with `make colle
 
 `make collect-stock-payloads` builds per-stock serving JSON on the lake for every `WATCHLIST_TICKERS` symbol. It calls the pinned investor-dashboard builders (`company_ir.run_serve`, which attaches `deep_dive`, and `dashboard_build.publish_fund_documents`). It does not collect from the network and it does not upload. Chart files stay with `make collect-dashboard-build`. The run order, the lake prefixes, and the still-open publisher from #114 are in [stock-payloads.md](stock-payloads.md).
 
-The CronJob `invdash-stock-payloads` is created with `suspend: true` (`15 8 * * 1`, America/New_York). An empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present. This job does not scan the prefs table.
+The CronJob `invdash-stock-payloads` runs on local kind (`suspend: false`, `15 8 * * 1`, America/New_York). An empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present. This job does not scan the prefs table.
 
 ### status feed
 
@@ -195,7 +195,7 @@ The file has one entry per Dash job id. The keys and value types match `app/stat
 
 ### fund-profile, deep-dive-collect, and q2-company-ir-collect
 
-These three are the JSON collectors `local_collect.py` lists under `AWS_JSON_JOBS`. The handlers work against a directory when `LAKE_LOCAL_DIR` is set, so the local jobs call them directly instead of `local_collect.py run`. Each CronJob is `suspend: true`. `make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` run one Job from the same manifests. The container mounts PVC `invdash-lake` at `/var/lib/invdash/lake` and sets `LAKE_LOCAL_DIR` to that path before the handler runs. The pod has no AWS credentials, no `invdash-ra-cert`, and no S3 call. Any credentials present in the process are dropped before the import.
+These three are the JSON collectors `local_collect.py` lists under `AWS_JSON_JOBS`. The handlers work against a directory when `LAKE_LOCAL_DIR` is set, so the local jobs call them directly instead of `local_collect.py run`. Each local CronJob is `suspend: false`. `make collect NAME=fund-profile`, `make collect NAME=deep-dive-collect`, and `make collect NAME=q2-company-ir-collect` still run one Job from the same manifests. The container mounts PVC `invdash-lake` at `/var/lib/invdash/lake` and sets `LAKE_LOCAL_DIR` to that path before the handler runs. The pod has no AWS credentials, no `invdash-ra-cert`, and no S3 call. Any credentials present in the process are dropped before the import.
 
 | Job | Schedule (America/New_York) | Handler | Active deadline |
 | --- | --- | --- | --- |
@@ -231,24 +231,32 @@ Non-secret values are ConfigMap `invdash-collector-config`:
 | `INVDASH_Q2_EXTRACT_ENABLED` | `false` |
 | `INVDASH_CUTOVER_GATE` | `false` until the cutover is approved. The local Job Finished equivalent does not change it |
 | `HYBRIDO_MIRROR_DIR` | `/Users/ram/invdash-mirror` |
-| `WATCHLIST_TICKERS` | empty until you set every watchlist symbol, comma-separated |
+| `WATCHLIST_TICKERS` | empty in the committed ConfigMap. Tilt and `make deploy` fill it from an untracked local file |
 | `LAKE_DIR` | `/var/lib/invdash/lake` |
 
 ### Watchlist source
 
 On AWS the collectors read the watchlist from the DynamoDB prefs table. A pod on this cluster has no AWS credentials and no prefs table, so the watchlist comes from `WATCHLIST_TICKERS` instead. With `LOCAL_COLLECT=1` (which `local_collect.py` sets), a non-empty value is the whole user-ticker input. The base tickers and index proxies are still added, the same as on Lambda.
 
-Set it once, then rerun:
+The committed ConfigMap keeps `WATCHLIST_TICKERS` empty so a personal watchlist is not committed to this public repo. Tilt, `make deploy`, and `make cluster-up` read an untracked local file and write that value into ConfigMap `invdash-collector-config` on every apply, so a Tilt reload does not clear the list.
+
+Read order:
+
+1. `WATCHLIST_TICKERS` in the process environment, when it is non-empty
+2. `INVDASH_COLLECTORS_ENV`, otherwise `~/.config/invdash-collectors.env`
+3. The gitignored overlay file `deploy/overlays/local/collectors/watchlist.local` (either `WATCHLIST_TICKERS=AAA,BBB` or a comma-separated line)
+4. Empty default, which makes the watchlist jobs refuse to start
 
 ```bash
 # in ~/.config/invdash-collectors.env (or the environment)
 WATCHLIST_TICKERS=AAA,BBB,CCC     # comma-separated symbols, no secrets
 
-kubectl --context kind-hcd apply -k deploy/overlays/local   # the ConfigMap must exist (or tilt up)
-make collect-secrets                                          # patches ConfigMap invdash-collector-config
+tilt up
+# or: make deploy
+# or: make cluster-up
 ```
 
-`make collect-secrets` prints `configmap invdash-collector-config key: WATCHLIST_TICKERS` and never the symbols. It warns on stderr, and still creates the Secrets, when `WATCHLIST_TICKERS` is not set.
+`make collect-secrets` still patches the same ConfigMap key and prints `configmap invdash-collector-config key: WATCHLIST_TICKERS`, never the symbols. A later Tilt reload puts back whatever the untracked file currently holds. Keep the list in that file. `make collect-secrets` warns on stderr, and still creates the Secrets, when `WATCHLIST_TICKERS` is not set.
 
 Jobs that read the watchlist are `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `options-daily`, `price-reconcile`, `release-day`, `sec-filings`, `short-interest`, `fund-filings`, `trend-metrics`, `dashboard-build`, `ticker-added`, `stock-payloads`, `deep-dive-collect`, and `q2-company-ir-collect`. `macro-daily`, `q1-fundamentals`, `gov-contracts`, `backfill`, `q2-company-ir-extract`, and `fund-profile` do not. `stock-payloads`, `deep-dive-collect`, and `q2-company-ir-collect` are stricter than the others: an empty `WATCHLIST_TICKERS` exits 1 even when AWS credentials are present, and they never scan the prefs table.
 
@@ -291,7 +299,7 @@ security add-generic-password -a invdash-mirror-ro -s invdash-mirror-access-key-
 security add-generic-password -a invdash-mirror-ro -s invdash-mirror-secret-access-key -w '<SECRET_ACCESS_KEY>' -U
 ```
 
-`make collect-secrets` also patches `WATCHLIST_TICKERS` on the ConfigMap when that variable is set. Apply the overlay first (`tilt up` or `kubectl --context kind-hcd apply -k deploy/overlays/local`) so the ConfigMap exists.
+`make collect-secrets` also patches `WATCHLIST_TICKERS` on the ConfigMap when that variable is set. Apply the overlay first (`tilt up`, `make deploy`, or `make cluster-up`) so the ConfigMap exists. Prefer keeping the list in `~/.config/invdash-collectors.env` so the next Tilt reload restores it.
 
 `local_collect` sets `LAKE_BUCKET` to `invdash-lake` when the variable is empty, so handlers that require a non-empty bucket can run. The filesystem client ignores that string. Sync rejects it. Before a real sync, set `INVDASH_BUCKET` in Secret `invdash-bucket-name`. The entrypoint copies that value to `LAKE_BUCKET` and does not print it.
 
@@ -371,9 +379,9 @@ A dry-run prints `create`, `update`, or `skip` and does not put objects. Run `ma
 | What you see | What to do |
 | --- | --- |
 | `missing API_KEY_...` or `SEC_USER_AGENT` | Run `make collect-secrets` after the env file or Keychain items exist. The message lists env names, not values. |
-| `invdash collect <name> needs a watchlist` | `WATCHLIST_TICKERS` is empty and this cluster has no prefs access. Set it in `~/.config/invdash-collectors.env` and run `make collect-secrets`. See [Watchlist source](#watchlist-source). |
+| `invdash collect <name> needs a watchlist` | `WATCHLIST_TICKERS` is empty and this cluster has no prefs access. Set it in `~/.config/invdash-collectors.env` and rerun `tilt up` or `make deploy`. `make collect-secrets` still patches the ConfigMap. See [Watchlist source](#watchlist-source). |
 | `Roles Anywhere is not configured` | Expected until Secret `invdash-ra-cert` and Secret `invdash-ra-config` exist. No upload was attempted. |
-| `invdash sync upload is off` | The cutover gate is closed. AWS schedules are still on. Leave the CronJobs suspended. |
+| `invdash sync upload is off` | The cutover gate is closed. AWS schedules are still on. Leave `invdash-sync` suspended. |
 | `Set LAKE_BUCKET to the lake bucket name` | `INVDASH_BUCKET` is missing, or it is still the collector placeholder. Put the real name in Secret `invdash-bucket-name`. |
 | `lake dir overlaps the PelFi mirror` | `LAKE_DIR` is the mirror directory or nested with it. Keep the lake at `/var/lib/invdash/lake`. |
 | `the read-only download is not configured` | The seed needs Secret `invdash-mirror-ro` and Secret `invdash-bucket-name`. Use the same Keychain items as `make invdash-mirror`. |
@@ -391,4 +399,4 @@ AWS schedules stay enabled until a later investor-dashboard change sets `disable
 
 ## What stays on AWS
 
-`q2-company-ir-serve` and the AWS `status-feed` Lambda stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. `fund-profile`, `deep-dive-collect`, and `q2-company-ir-collect` have local CronJobs that stay suspended and write only to the lake PVC, including `serving/status.json`. They do not upload, and the AWS schedules for those three stay on until a later cutover. `q2-company-ir-extract` stays refused while Dash's `job:Q2C?partial` rule is enabled. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The local status feed writes `serving/status.json` after each finished collector. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot, including `serving/status.json`, into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `serving/stock/<T>.json` is still built by `make collect-stock-payloads` from files already on the lake, not by the sync.
+`q2-company-ir-serve` and the AWS `status-feed` Lambda stay on AWS, along with `prefs_api`, `sms_notifier`, and `key_rotation_check`. `fund-profile`, `deep-dive-collect`, and `q2-company-ir-collect` have local CronJobs that run on kind and write only to the lake PVC, including `serving/status.json`. They do not upload, and the AWS schedules for those three stay on until a later cutover. `q2-company-ir-extract` stays refused while Dash's `job:Q2C?partial` rule is enabled. The local `dashboard-build` writes `serving/dashboard.json` and `serving/chart_data/` into the local lake. The local status feed writes `serving/status.json` after each finished collector. The Parquet sync does not upload them. `make lake-publish` copies that lake snapshot, including `serving/status.json`, into the local `hcd-serving` emulators only. It does not upload to AWS and it leaves the cutover gate closed. `serving/stock/<T>.json` is still built by `make collect-stock-payloads` from files already on the lake, not by the sync.

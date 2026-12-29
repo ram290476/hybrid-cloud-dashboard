@@ -333,7 +333,10 @@ def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
     assert "invdash-q2-company-ir-collect" in names
     for doc in docs:
         assert doc["kind"] == "CronJob"
-        assert doc["spec"]["suspend"] is True
+        if doc["metadata"]["name"] == "invdash-sync":
+            assert doc["spec"]["suspend"] is True
+        else:
+            assert doc["spec"]["suspend"] is False
         assert doc["spec"]["timeZone"] == "America/New_York"
         assert doc["spec"]["concurrencyPolicy"] == "Forbid"
         rendered = yaml.dump(doc)
@@ -353,7 +356,7 @@ def test_rendered_manifests_match_the_files_and_stay_free_of_secrets():
     daily_text = yaml.dump(daily)
     assert "invdash-collector-keys" in daily_text
     assert "invdash-ra-cert" not in daily_text
-    assert daily["spec"]["suspend"] is True
+    assert daily["spec"]["suspend"] is False
     assert sync["spec"]["suspend"] is True
     assert sync["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"] == ["sync"]
     assert "invdash-bucket-name" in sync_text
@@ -639,6 +642,11 @@ def test_image_pin_is_shared_and_the_dockerfile_does_not_listen():
     assert ref in tilt
     assert 'build_args = {"INVDASH_REF": INVDASH_REF}' in tilt
     assert 'port_forwards = "8080:8080"' in tilt
+    assert "scripts/invdash_local_watchlist.py" in tilt
+    assert "watchlist.local" in tilt
+    assert 'kustomize("deploy/overlays/local")' in tilt
+    assert "--kustomize" in tilt
+    assert "allow_duplicates" not in tilt
 
 
 def _imported_top_level_modules(path: Path) -> set[str]:
@@ -733,6 +741,7 @@ def test_cutover_gate_blocks_upload_and_rejects_the_placeholder(monkeypatch, tmp
     assert "Job Finished" in collectors.cutover_block_message()
     assert "does not disable" in collectors.cutover_block_message()
     assert "AWS schedules" in collectors.cutover_block_message()
+    assert "invdash-sync stays" in collectors.cutover_block_message()
     assert collectors.sync_bucket_block({"LAKE_BUCKET": "invdash-lake"})
     assert collectors.sync_bucket_block({})
     assert collectors.sync_bucket_block({"INVDASH_BUCKET": "named-in-env"}) is None
@@ -904,6 +913,7 @@ def test_no_live_account_material_in_the_collector_tree():
     banned_account = "3086" + "39168050"
     roots = [
         ROOT / "scripts" / "invdash_collectors.py",
+        ROOT / "scripts" / "invdash_local_watchlist.py",
         ROOT / "scripts" / "invdash_lake_seed.py",
         ROOT / "scripts" / "invdash-collectors-secret.sh",
         ROOT / "deploy" / "collectors",
@@ -944,6 +954,7 @@ def test_deploy_image_tag_follows_invdash_ref():
     assert f'img="localhost:5001/hcd-data-jobs:dev-{ref[:12]}"' in plan
     assert f"--build-arg INVDASH_REF={ref}" in plan
     assert 'kind load docker-image "$img" --name hcd' in plan
+    assert "scripts/invdash_local_watchlist.py --inject" in plan
     assert "kubectl --context kind-hcd apply -f" in plan
     # A stale :dev or :ci tag is never reused. Every deploy builds.
     assert "docker image inspect" not in plan
@@ -1237,7 +1248,7 @@ def test_dashboard_build_runs_the_schedule_event_against_the_lake(monkeypatch, t
     assert "dashboard-build failed: RuntimeError" in capsys.readouterr().err
 
 
-def test_local_cronjobs_are_suspended_plain_jobs_with_no_aws_publishing():
+def test_local_cronjobs_are_unsuspended_plain_jobs_with_no_aws_publishing():
     docs = {doc["metadata"]["name"]: doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc}
     build = docs["invdash-dashboard-build"]
     assert build["spec"]["schedule"] == "45 7,9,11,13,15,17,19,21 * * 1-5"
@@ -1248,7 +1259,7 @@ def test_local_cronjobs_are_suspended_plain_jobs_with_no_aws_publishing():
     assert stock["spec"]["schedule"] == "15 8 * * 1"
     for doc, args in ((build, ["dashboard-build"]), (ticker, ["ticker-added"]), (stock, ["stock-payloads"])):
         assert doc["kind"] == "CronJob"
-        assert doc["spec"]["suspend"] is True
+        assert doc["spec"]["suspend"] is False
         assert doc["spec"]["concurrencyPolicy"] == "Forbid"
         container = doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
         assert container["args"] == args
@@ -1482,6 +1493,9 @@ def test_watchlist_example_stays_a_placeholder_and_the_configmap_stays_empty():
     config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
     assert config["data"]["WATCHLIST_TICKERS"] == ""
     assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"
+    gitignore = (ROOT / ".gitignore").read_text()
+    assert "deploy/overlays/local/collectors/watchlist.local" in gitignore
+    assert not (COLLECTORS_DIR / "watchlist.local").exists()
 
 
 def _stock_doc(ticker, *, dive=True):
@@ -1811,7 +1825,10 @@ def test_collect_status_is_a_manual_job_and_not_a_cronjob():
     assert "invdash-status-feed" not in workloads
     for doc in yaml.safe_load_all(workloads):
         if doc:
-            assert doc["spec"]["suspend"] is True
+            if doc["metadata"]["name"] == "invdash-sync":
+                assert doc["spec"]["suspend"] is True
+            else:
+                assert doc["spec"]["suspend"] is False
     makefile = (ROOT / "Makefile").read_text()
     assert "collect-status:\n\t@$(MAKE) collect NAME=status-feed" in makefile
     planned = subprocess.run(["make", "-n", "collect-status"], cwd=ROOT, capture_output=True, text=True, check=False)
@@ -1824,7 +1841,7 @@ def test_collect_status_is_a_manual_job_and_not_a_cronjob():
 # ---- lake JSON collectors: fund-profile, deep-dive-collect, q2-company-ir-collect ----
 
 
-def test_json_lake_cronjobs_are_suspended_on_the_aws_schedules():
+def test_json_lake_cronjobs_run_locally_on_the_aws_schedules():
     docs = {
         doc["metadata"]["name"]: doc
         for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text())
@@ -1838,7 +1855,7 @@ def test_json_lake_cronjobs_are_suspended_on_the_aws_schedules():
     for name, (schedule, deadline, job_id) in expected.items():
         doc = docs[name]
         assert doc["kind"] == "CronJob"
-        assert doc["spec"]["suspend"] is True
+        assert doc["spec"]["suspend"] is False
         assert doc["spec"]["schedule"] == schedule
         assert doc["spec"]["timeZone"] == "America/New_York"
         assert doc["spec"]["jobTemplate"]["spec"]["activeDeadlineSeconds"] == deadline
@@ -2033,3 +2050,106 @@ def test_json_lake_watchlist_jobs_refuse_an_empty_list_even_with_aws_credentials
     assert collectors.watchlist_block("fund-profile", {}) is None
     assert collectors.q2_blocked({})
     assert "job:Q2C?partial" in collectors.q2_blocked({})
+
+
+# ---- local watchlist survives Tilt reloads without committing a personal list ----
+
+watchlist_helper = _load("invdash_local_watchlist", "invdash_local_watchlist.py")
+
+
+def test_local_cronjob_suspend_rule_keeps_only_sync_suspended():
+    assert collectors.local_cronjob_suspend("sync") is True
+    assert collectors.local_cronjob_suspend("invdash-sync") is True
+    assert collectors.local_cronjob_suspend("daily-prices") is False
+    assert collectors.local_cronjob_suspend("ticker-added") is False
+    docs = [doc for doc in yaml.safe_load_all((COLLECTORS_DIR / "workloads.yaml").read_text()) if doc]
+    suspended = [doc["metadata"]["name"] for doc in docs if doc["spec"]["suspend"] is True]
+    unsuspended = [doc["metadata"]["name"] for doc in docs if doc["spec"]["suspend"] is False]
+    assert suspended == ["invdash-sync"]
+    assert "invdash-ticker-added" in unsuspended
+    assert "invdash-daily-prices" in unsuspended
+    assert len(unsuspended) == 20
+    config = yaml.safe_load((COLLECTORS_DIR / "configmap.yaml").read_text())
+    assert config["data"]["INVDASH_CUTOVER_GATE"] == "false"
+    for cloud in ("aws", "azure", "gcp"):
+        overlay = ROOT / "deploy" / "overlays" / cloud
+        assert not overlay.exists()
+    terraform = ROOT / "infra" / "terraform"
+    for path in terraform.rglob("*"):
+        if path.is_file():
+            text = path.read_text(errors="ignore")
+            assert "invdash-sync" not in text
+            assert "WATCHLIST_TICKERS" not in text
+
+
+def test_local_watchlist_defaults_empty_and_reads_untracked_files(tmp_path, monkeypatch):
+    env_file = tmp_path / "collectors.env"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("WATCHLIST_TICKERS", raising=False)
+    monkeypatch.delenv("INVDASH_COLLECTORS_ENV", raising=False)
+    monkeypatch.setattr(watchlist_helper, "OVERLAY_WATCHLIST", tmp_path / "missing.local")
+    assert watchlist_helper.resolve_watchlist() == ""
+    env_file.write_text(
+        "API_KEY_FRED=sentinel-fred-value\nWATCHLIST_TICKERS=aaa, BBB,aaa\n"
+    )
+    monkeypatch.setenv("INVDASH_COLLECTORS_ENV", str(env_file))
+    assert watchlist_helper.resolve_watchlist() == "AAA,BBB"
+    sources = watchlist_helper.source_paths()
+    assert env_file in sources
+    overlay = tmp_path / "watchlist.local"
+    overlay.write_text("WATCHLIST_TICKERS=ccc\n")
+    monkeypatch.setattr(watchlist_helper, "OVERLAY_WATCHLIST", overlay)
+    # The env file wins over the overlay file.
+    assert watchlist_helper.resolve_watchlist() == "AAA,BBB"
+    env_file.write_text("API_KEY_FRED=sentinel-fred-value\nWATCHLIST_TICKERS=\n")
+    assert watchlist_helper.resolve_watchlist() == "CCC"
+    rendered = watchlist_helper.render_local_configmap()
+    assert 'WATCHLIST_TICKERS: "CCC"' in rendered
+    assert "namespace: hcd" in rendered
+    assert "sentinel-fred-value" not in rendered
+    assert 'INVDASH_CUTOVER_GATE: "false"' in rendered
+    injected = watchlist_helper.inject_watchlist(
+        'data:\n  WATCHLIST_TICKERS: ""\n  INVDASH_CUTOVER_GATE: "false"\n'
+    )
+    assert 'WATCHLIST_TICKERS: "CCC"' in injected
+    assert 'INVDASH_CUTOVER_GATE: "false"' in injected
+
+
+def test_local_watchlist_cli_hides_secrets_and_refuses_substitution(tmp_path):
+    env_file = tmp_path / "collectors.env"
+    env_file.write_text("API_KEY_FRED=sentinel-fred-value\nWATCHLIST_TICKERS=AAA,BBB\n")
+    env = os.environ.copy()
+    env["INVDASH_COLLECTORS_ENV"] = str(env_file)
+    env["HOME"] = str(tmp_path)
+    env.pop("WATCHLIST_TICKERS", None)
+    printed = subprocess.run(
+        [sys.executable, str(SCRIPTS / "invdash_local_watchlist.py"), "--configmap"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert printed.returncode == 0, printed.stderr
+    assert "sentinel-fred-value" not in printed.stdout + printed.stderr
+    assert 'WATCHLIST_TICKERS: "AAA,BBB"' in printed.stdout
+    sources = subprocess.run(
+        [sys.executable, str(SCRIPTS / "invdash_local_watchlist.py"), "--sources"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert sources.returncode == 0, sources.stderr
+    assert str(env_file) in sources.stdout
+    assert "AAA,BBB" not in sources.stdout
+    env_file.write_text("WATCHLIST_TICKERS=$(echo pwned)\n")
+    refused = subprocess.run(
+        [sys.executable, str(SCRIPTS / "invdash_local_watchlist.py"), "--configmap"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert refused.returncode == 1
+    assert "command substitution" in refused.stderr
+    assert "pwned" not in refused.stdout + refused.stderr

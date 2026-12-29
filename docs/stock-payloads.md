@@ -55,7 +55,7 @@ Chart, written by `dashboard-build`, not by this job:
 
 ## Run order
 
-Context `kind-hcd`, namespace `hcd`. CronJobs stay suspended. Set `WATCHLIST_TICKERS` with `make collect-secrets` before the jobs that read it.
+Context `kind-hcd`, namespace `hcd`. Local collector CronJobs run on kind. `invdash-sync` stays suspended. Set `WATCHLIST_TICKERS` in `~/.config/invdash-collectors.env` so Tilt can keep the ConfigMap filled. `make collect-secrets` still patches the same key.
 
 1. `make collect-seed`, then the collectors you need (`make collect NAME=...`). Company metrics and fund holdings have to be on the lake or the ticker is skipped.
 2. `make collect-dashboard-build`. Writes `serving/dashboard.json` and `serving/chart_data/<T>.json`. Also writes `serving/funds/<T>.json` when the fund map has funds.
@@ -64,7 +64,7 @@ Context `kind-hcd`, namespace `hcd`. CronJobs stay suspended. Set `WATCHLIST_TIC
 
 Until PR #115 merges, the three emulators keep the last `local-seed` or `dash-import` objects. Running this job updates the lake only.
 
-`invdash-stock-payloads` is `suspend: true` on `15 8 * * 1`, America/New_York. Leave it suspended. `INVDASH_CUTOVER_GATE` stays `false`. This job does not call the Parquet sync.
+`invdash-stock-payloads` is `suspend: false` on local kind (`15 8 * * 1`, America/New_York). `invdash-sync` stays suspended. `INVDASH_CUTOVER_GATE` stays `false`. This job does not call the Parquet sync.
 
 ## Empty watchlist
 

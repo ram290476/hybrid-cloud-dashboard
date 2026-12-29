@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+# Personal local watchlist for Tilt. The committed ConfigMap stays empty.
+deploy/overlays/local/collectors/watchlist.local
 **/config.json
 sync/config.yaml
 **/*.tfvars
