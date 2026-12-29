@@ -174,13 +174,14 @@ WATCHLIST_SEEN_KEY = "_hybrido/watchlist-seen.json"
 # stock-payloads: local serve of per-stock JSON from the lake. It calls the
 # pinned builders (company_ir.run_serve and dashboard_build.publish_fund_documents)
 # and does not collect. fund-profile and deep-dive-collect are separate lake
-# CronJobs below and stay suspended. Monday 08:15 America/New_York.
+# CronJobs below. On the local overlay they run; invdash-sync stays suspended.
+# Monday 08:15 America/New_York.
 STOCK_PAYLOADS_JOB = "stock-payloads"
 STOCK_PAYLOADS_SCHEDULE = "15 8 * * 1"
 # JSON collectors that local_collect.py lists under AWS_JSON_JOBS. The handlers
 # write the same keys as files when LAKE_LOCAL_DIR is set. They are not in
 # COLLECTORS, so `local_collect.py run` cannot start them. The CronJobs call
-# the handlers from this module and stay suspended.
+# the handlers from this module. On the local overlay they are unsuspended.
 # Deadlines: fund-profile and deep-dive-collect match the Lambda timeout in
 # investor-dashboard var.jobs. Q2C's Lambda is 300s (COLLECT_BUDGET_S is 280);
 # the local crawl budget is 1800s so a weekly company-IR collect can finish.
@@ -818,9 +819,15 @@ def _pod_spec(
     )
 
 
+def local_cronjob_suspend(name: str) -> bool:
+    """Local overlay: collector CronJobs run. invdash-sync stays suspended."""
+    return name in {"sync", "invdash-sync"}
+
+
 def render_cronjob(spec: Collector) -> str:
     schedule = k8s_schedule(spec)
     body = _pod_spec("collect", ["run", spec.name], spec.active_deadline_seconds)
+    suspend = "true" if local_cronjob_suspend(spec.name) else "false"
     return "\n".join(
         [
             "apiVersion: batch/v1",
@@ -834,7 +841,7 @@ def render_cronjob(spec: Collector) -> str:
             "spec:",
             f"  timeZone: {TIMEZONE}",
             f"  schedule: {json.dumps(schedule)}",
-            "  suspend: true",
+            f"  suspend: {suspend}",
             "  concurrencyPolicy: Forbid",
             "  successfulJobsHistoryLimit: 1",
             "  failedJobsHistoryLimit: 2",
@@ -851,6 +858,7 @@ def render_cronjob(spec: Collector) -> str:
 def render_local_cronjob(kind: str, job_id: str, schedule: str, deadline: int, starting_deadline: int) -> str:
     """CronJob for a local stand-in job (dashboard-build, ticker-added). Same shape as a collector."""
     body = _pod_spec("collect", [kind], deadline)
+    suspend = "true" if local_cronjob_suspend(kind) else "false"
     return "\n".join(
         [
             "apiVersion: batch/v1",
@@ -864,7 +872,7 @@ def render_local_cronjob(kind: str, job_id: str, schedule: str, deadline: int, s
             "spec:",
             f"  timeZone: {TIMEZONE}",
             f"  schedule: {json.dumps(schedule)}",
-            "  suspend: true",
+            f"  suspend: {suspend}",
             "  concurrencyPolicy: Forbid",
             "  successfulJobsHistoryLimit: 1",
             "  failedJobsHistoryLimit: 2",
@@ -913,12 +921,14 @@ def render_workloads() -> str:
             f"# investor-dashboard pin {INVDASH_REF}",
             "# CronJob timeZone is America/New_York. Kubernetes has no year field and no '?'.",
             "# Sync is hourly at minute 40 on weekdays. The investor-dashboard contract does not set that cadence.",
-            "# suspend is true until the cutover gate is opened. This file does not disable AWS schedules.",
+            "# Local overlay: every invdash-* CronJob except invdash-sync has suspend false.",
+            "# invdash-sync stays suspend true. INVDASH_CUTOVER_GATE stays false. AWS schedules stay on.",
+            "# This file does not disable AWS schedules and is not applied to AWS, Azure, or GCP.",
             "# trend-metrics and q2-company-ir-extract have no CronJob.",
             "# dashboard-build and ticker-added are the local stand-ins for the EventBridge rules that",
             "# start them on AWS. stock-payloads builds serving/stock and serving/funds from the lake.",
             "# fund-profile, deep-dive-collect, and q2-company-ir-collect write only to the lake PVC.",
-            "# They stay suspended. q2-company-ir-collect does not run q2-company-ir-extract.",
+            "# q2-company-ir-collect does not run q2-company-ir-extract.",
             "# See docs/invdash-collectors.md and docs/stock-payloads.md.",
         ]
     )
@@ -1007,7 +1017,9 @@ def render_job(kind: str, image: str | None = None) -> str:
     )
 
 
-def render_configmap() -> str:
+def render_configmap(watchlist: str = "") -> str:
+    """Committed ConfigMap. watchlist stays empty in git; Tilt fills it from a local file."""
+    watchlist_yaml = json.dumps(watchlist)
     return "\n".join(
         [
             "apiVersion: v1",
@@ -1033,9 +1045,11 @@ def render_configmap() -> str:
             "  # PelFi mirror directory. --lake-dir must be a different path. Matches make invdash-mirror.",
             f"  HYBRIDO_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
             f"  INVDASH_MIRROR_DIR: {seed.MIRROR_DIR_DEFAULT}",
-            "  # Local source of the watchlist. Set every symbol here, comma-separated, with make collect-secrets.",
+            "  # Local source of the watchlist. The committed value is empty.",
+            "  # Tilt and make deploy fill this from ~/.config/invdash-collectors.env",
+            "  # (or INVDASH_COLLECTORS_ENV, or the gitignored overlay file watchlist.local).",
             "  # Empty fails the jobs that read the watchlist. This cluster has no prefs access.",
-            '  WATCHLIST_TICKERS: ""',
+            f"  WATCHLIST_TICKERS: {watchlist_yaml}",
             '  POWERTOOLS_TRACE_DISABLED: "true"',
             "  POWERTOOLS_SERVICE_NAME: invdash",
             "  POWERTOOLS_METRICS_NAMESPACE: InvestorDashboard",
@@ -1969,8 +1983,9 @@ def cutover_open(env: dict | None = None) -> bool:
 def cutover_block_message() -> str:
     return (
         "invdash sync upload is off. The cutover gate is closed. AWS schedules are "
-        "still on, and this cluster does not disable them. The CronJobs stay "
-        "suspended. The local Job Finished equivalent (dashboard-build pending "
+        "still on, and this cluster does not disable them. invdash-sync stays "
+        "suspended. Local collector CronJobs write only to the kind lake and do "
+        "not open the gate. The local Job Finished equivalent (dashboard-build pending "
         "marker and ticker-added) does not open the gate. A dry-run does not upload. "
         "See docs/invdash-collectors.md."
     )

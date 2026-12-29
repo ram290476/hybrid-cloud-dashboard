@@ -8,7 +8,7 @@ Uploads go only to the same local emulator endpoints as `make dash-import`. The 
 
 ## Run order
 
-kubectl context is **`kind-hcd`**. The lake PVC and the backends are in namespace **`hcd`**. The emulators are in namespace `hcd-deps`. CronJobs stay suspended; run the jobs by hand.
+kubectl context is **`kind-hcd`**. The lake PVC and the backends are in namespace **`hcd`**. The emulators are in namespace `hcd-deps`. Local collector CronJobs run on kind. `invdash-sync` stays suspended. `make lake-publish` is still a manual step after the lake has serving files.
 
 1. Fill the lake. `make collect-seed` downloads the Parquet allowlist. For a fresher day, run the collectors that feed the dashboard, still by hand: `daily-prices`, `hourly-prices`, `news-sentiment`, `regulatory-feeds`, `gov-contracts`, `macro-daily`, `q1-fundamentals`, `short-interest`, `options-daily`, `backfill`, `price-reconcile`, `release-day`, `sec-filings`, and `fund-filings`. `make collect NAME=daily-prices` is the form. `trend-metrics` runs as a follow-up of the jobs that chain it. A finished trigger job writes `serving/dashboard-build/_debounce.json`. The seed allowlist does not include `serving/dashboard.json` or `serving/chart_data/`.
 2. Build the serving files. `make collect-dashboard-build` runs CronJob `invdash-dashboard-build`. It writes `serving/dashboard.json`, `serving/chart_data/<T>.json`, and, when the fund inputs are present, `serving/funds/<T>.json` under `/var/lib/invdash/lake`. It does not write `serving/stock/<T>.json`.

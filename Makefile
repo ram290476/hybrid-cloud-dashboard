@@ -108,7 +108,7 @@ collect-stock-payloads:
 collect-status:
 	@$(MAKE) collect NAME=status-feed TIMEOUT=600
 
-# Lake-only JSON collectors. Suspended CronJobs; these targets run one Job.
+# Lake-only JSON collectors. Local CronJobs run on kind; these targets run one Job.
 # They write to the invdash-lake PVC and do not upload. See docs/invdash-collectors.md.
 .PHONY: collect-fund-profile collect-deep-dive-collect collect-q2-company-ir-collect
 collect-fund-profile:
@@ -151,7 +151,7 @@ deploy:
 	trap 'rm -f "$$raw" "$$pinned"' EXIT; \
 	docker build -f deploy/collectors/Dockerfile --build-arg INVDASH_REF=$(INVDASH_REF) -t "$$img" .; \
 	kind load docker-image "$$img" --name hcd; \
-	kubectl --context kind-hcd kustomize deploy/overlays/local > "$$raw"; \
+	kubectl --context kind-hcd kustomize deploy/overlays/local | python3 scripts/invdash_local_watchlist.py --inject > "$$raw"; \
 	sed "s|$(DATA_JOBS_IMAGE):[A-Za-z0-9._-]*|$$img|g" "$$raw" > "$$pinned"; \
 	kubectl --context kind-hcd apply -f "$$pinned"
 
@@ -179,7 +179,7 @@ cluster-up:
 	  printf '%s\n' '[host."http://kind-registry:5000"]' | docker exec -i "$$node" cp /dev/stdin /etc/containerd/certs.d/localhost:5001/hosts.toml; \
 	done
 	helm --kube-context kind-hcd upgrade --install eg oci://docker.io/envoyproxy/gateway-helm --namespace envoy-gateway-system --create-namespace
-	kubectl --context kind-hcd apply -k deploy/overlays/local
+	kubectl --context kind-hcd kustomize deploy/overlays/local | python3 scripts/invdash_local_watchlist.py --inject | kubectl --context kind-hcd apply -f -
 
 cluster-down:
 	kind delete cluster --name hcd || true
