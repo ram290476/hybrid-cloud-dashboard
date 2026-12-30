@@ -22,6 +22,8 @@ Reviewed `86164ff05a5292d68b0ac8258eea966a0b5b6a4a..06468a2bba69ec2842287a441f35
 
 **Hybrid behavior kept:** `frontend/hybrid.html`, local `config.json` dev auth (`authMode: dev`, `DEV_INJECT_TOKEN`), the facade, and `hcd-sync` are unchanged.
 
+**Reverted at Ram's request (#137).** The watchlist wording ported from `06468a2` in #132 was reverted. `frontend/account-settings.js` toast, add-field hint, and footer, plus `frontend/settings-model.test.js` and `frontend/settings-scroll.test.js`, are back to their pre-#132 text (for example, "Its history will backfill automatically."). The next sync must not re-port that copy. The recorded sync point stays `06468a2bba69ec2842287a441f35fdf545321172`. #134 and #136 stay intact.
+
 Issue #131.
 
 ## 2026-12-16 — `86164ff`
