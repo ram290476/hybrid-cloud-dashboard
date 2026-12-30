@@ -157,11 +157,13 @@ deploy:
 	kubectl --context kind-hcd apply -f "$$pinned"
 
 terraform-validate:
+	terraform fmt -check -recursive infra/terraform
 	@set -e; for dir in infra/terraform/gcp infra/terraform/aws infra/terraform/azure infra/terraform/cloudflare infra/terraform/aws/modules/lambda-url infra/terraform/labs/eks infra/terraform/labs/aks infra/terraform/labs/gke; do \
 	  echo "== $$dir"; \
 	  terraform -chdir=$$dir init -backend=false -input=false -lockfile=readonly >/tmp/hcd-tf-init.log; \
 	  terraform -chdir=$$dir validate; \
 	done
+	terraform -chdir=infra/terraform/aws test
 
 cluster-up:
 	@if ! docker inspect kind-registry >/dev/null 2>&1; then \

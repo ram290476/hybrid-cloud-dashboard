@@ -42,3 +42,20 @@ variable "callback_url" {
   type    = string
   default = "http://localhost/callback"
 }
+
+variable "monthly_budget_usd" {
+  type        = number
+  default     = 15
+  description = "Monthly AWS cost budget in USD. Notifications fire at 80% actual and 100% forecasted when budget_emails is set."
+
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd must be greater than 0."
+  }
+}
+
+variable "budget_emails" {
+  type        = list(string)
+  default     = []
+  description = "Leave empty to keep the monthly budget without email notifications. Never commit a real email address."
+}

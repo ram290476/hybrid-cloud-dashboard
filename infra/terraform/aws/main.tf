@@ -129,3 +129,35 @@ resource "aws_iam_role" "github" {
   name               = "hcd-github-actions"
   assume_role_policy = data.aws_iam_policy_document.github.json
 }
+
+# Monthly cost cap. Budget alerts are free. Leave budget_emails empty to skip
+# notifications, the same way the GCP root skips its budget when billing_account
+# is empty. AWS Budgets is a us-east-1 API; a later apply should use that region
+# for this resource. This root stays validate-only.
+resource "aws_budgets_budget" "monthly" {
+  name         = "hcd-monthly"
+  budget_type  = "COST"
+  limit_amount = tostring(var.monthly_budget_usd)
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  dynamic "notification" {
+    for_each = length(var.budget_emails) == 0 ? [] : [
+      {
+        notification_type = "ACTUAL"
+        threshold         = 80
+      },
+      {
+        notification_type = "FORECASTED"
+        threshold         = 100
+      },
+    ]
+    content {
+      comparison_operator        = "GREATER_THAN"
+      threshold                  = notification.value.threshold
+      threshold_type             = "PERCENTAGE"
+      notification_type          = notification.value.notification_type
+      subscriber_email_addresses = var.budget_emails
+    }
+  }
+}
